@@ -1,0 +1,67 @@
+name: lycoris
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+maintainer: tsukinaha
+description: Pure-Rust native Apple Music desktop client built with GPUI (Lyrune + amdc)
+vendor: Lycoris
+homepage: https://github.com/tsukinaha/lycoris
+license: GPL-3.0-only
+section: sound
+priority: optional
+overrides:
+  deb:
+    depends:
+      - libc6 (>= ${GLIBC_VERSION})
+      - libasound2
+      - libfontconfig1
+      - libgcc-s1
+      - libglib2.0-0
+      - libwayland-client0
+      - libwayland-egl1
+      - libegl1
+      - libxcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libvulkan1
+    suggests:
+      - "pipewire-alsa | pulseaudio"
+  rpm:
+    depends:
+      - glibc >= ${GLIBC_VERSION}
+      - alsa-lib
+      - fontconfig
+      - libgcc
+      - glib2
+      - libwayland-client
+      - libwayland-egl
+      - libglvnd-egl
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - vulkan-loader
+  archlinux:
+    depends:
+      - alsa-lib
+      - fontconfig
+      - gcc-libs
+      - glibc >= ${GLIBC_VERSION}
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - vulkan-icd-loader
+      - wayland
+contents:
+  - src: ${BINARY_DIR}/lycoris
+    dst: /usr/bin/lycoris
+    file_info:
+      mode: 0755
+  - src: packaging/linux/lycoris.desktop
+    dst: /usr/share/applications/lycoris.desktop
+  - src: packaging/linux/lycoris.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/lycoris.svg
+  - src: ${BINARY_DIR}/README.md
+    dst: /usr/share/doc/lycoris/README.md
+  - src: ${BINARY_DIR}/LICENSE
+    dst: /usr/share/licenses/lycoris/LICENSE

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lycoris
+Comment=Fast native Apple Music desktop client built with Rust and GPUI
+Exec=lycoris
+Icon=lycoris
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=Music;Audio;Player;Apple Music;ALAC;Lossless;
+StartupNotify=true
+StartupWMClass=lycoris

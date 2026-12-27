@@ -1,0 +1,985 @@
+//! 音源任务调度和播放控制；队列组成在 queue，外部状态同步在 playback_sync。
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use gpui::{Context, Entity, EventEmitter};
+use lycoris_api::{PlaylistPage, ProtocolClient, Quality, Track, UserPlaylistId};
+use lycoris_audio::{
+    AudioCache, AudioPlayer, PlaybackLoadEvent, PlaybackLocation, prepare_playback,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::runtime::RUNTIME;
+use crate::settings::{
+    AppSettings, PersistedPlayback, PersistedQueueContinuation, RepeatMode,
+};
+
+use super::account::Account;
+use super::lyrics_loading::LyricsCache;
+use super::navigation::SharedPlaylistResource;
+#[cfg(target_os = "linux")]
+use super::playback_sync::{duration_micros, mpris_track_id};
+use super::playlists::PlaylistPageKey;
+use super::preferences::Preferences;
+use super::queue::PlaybackQueue;
+use crate::singleflight::SingleFlight;
+#[cfg(target_os = "linux")]
+use crate::{inhibit::InhibitHandle, mpris::MprisHandle};
+
+const TRACK_PRESENTATION_TIMEOUT: Duration = Duration::from_millis(450);
+
+enum SourceEnd {
+    Reload,
+    Finish,
+}
+
+pub(crate) struct Playback {
+    pub(super) state: PlaybackState,
+    pub(super) account: Entity<Account>,
+    pub(super) preferences: Entity<Preferences>,
+    pub(super) lyrics: Entity<LyricsCache>,
+    pub(super) audio_cache: Option<AudioCache>,
+    audio_cache_maintenance: Option<JoinHandle<()>>,
+    pub(super) protocol_client: Option<ProtocolClient>,
+    pub(super) playlist_page_requests: SingleFlight<PlaylistPageKey, PlaylistPage>,
+    pub(super) background_tick_wake: Option<mpsc::Sender<()>>,
+    #[cfg(target_os = "linux")]
+    pub(super) mpris: Option<MprisHandle>,
+    #[cfg(target_os = "linux")]
+    pub(super) inhibit: Option<InhibitHandle>,
+    #[cfg(target_os = "linux")]
+    pub(super) last_mpris_position_sync: Instant,
+}
+
+pub(super) enum PlaybackEvent {
+    TrackStarted {
+        mid: String,
+        duration: Duration,
+        position: Duration,
+        generation: u64,
+    },
+    #[cfg(target_os = "linux")]
+    Stopped,
+    PlayBrowsedTrack,
+    CloseQualityMenu,
+    QualityOptionsLoaded(Result<(), String>),
+    #[cfg(target_os = "linux")]
+    VolumeChanged(f32),
+    PlaylistLoaded(SharedPlaylistResource),
+    PlaylistPlayed(UserPlaylistId),
+    Error(String),
+}
+
+impl EventEmitter<PlaybackEvent> for Playback {}
+
+impl Playback {
+    pub(super) fn new(
+        state: PlaybackState,
+        account: Entity<Account>,
+        preferences: Entity<Preferences>,
+        lyrics: Entity<LyricsCache>,
+        audio_cache: Option<AudioCache>,
+        protocol_client: Option<ProtocolClient>,
+        playlist_page_requests: SingleFlight<PlaylistPageKey, PlaylistPage>,
+    ) -> Self {
+        Self {
+            state,
+            account,
+            preferences,
+            lyrics,
+            audio_cache,
+            audio_cache_maintenance: None,
+            protocol_client,
+            playlist_page_requests,
+            background_tick_wake: None,
+            #[cfg(target_os = "linux")]
+            mpris: None,
+            #[cfg(target_os = "linux")]
+            inhibit: None,
+            #[cfg(target_os = "linux")]
+            last_mpris_position_sync: Instant::now(),
+        }
+    }
+
+    pub(super) fn start_audio_cache_maintenance(&mut self) {
+        if let Some(task) = self.audio_cache_maintenance.take() {
+            task.abort();
+        }
+        let Some(cache) = self.audio_cache.clone() else {
+            return;
+        };
+        self.audio_cache_maintenance = Some(RUNTIME.spawn(async move {
+            let _ = cache.maintain().await;
+        }));
+    }
+
+    pub(super) fn finish_background_tasks(&mut self) {
+        if let Some(task) = self.audio_cache_maintenance.take() {
+            task.abort();
+        }
+    }
+
+    // 退出账号先失效并停止设备，撤销凭据后才清空可见状态。
+    pub(super) fn invalidate_session(&mut self) {
+        self.state.queue_generation = self.state.queue_generation.wrapping_add(1);
+        self.state.load.invalidate();
+        self.cancel_history_sync();
+        self.stop_source(SourceEnd::Finish);
+    }
+
+    pub(super) fn clear_session(&mut self, cx: &mut Context<Self>) {
+        self.state.queue = None;
+        self.state.queue_play_pending = false;
+        self.state.queue_version = self.state.queue_version.wrapping_add(1);
+        self.state.recommendation_loading = false;
+        self.state.waiting_for_recommendation = false;
+        self.state.current_track = None;
+        self.state.load.clear();
+        self.state.started = false;
+        self.wake_playback_tick();
+        self.state.location = None;
+        self.state.active_quality = self.preferences.read(cx).settings.playback_quality;
+        self.state.available_qualities.clear();
+        self.state.position = Duration::ZERO;
+        self.clear_persisted_playback(cx);
+        #[cfg(target_os = "linux")]
+        {
+            self.sync_mpris(false, cx);
+            self.sync_inhibit();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn notify_error(&self, message: impl Into<String>, cx: &mut Context<Self>) {
+        cx.emit(PlaybackEvent::Error(message.into()));
+    }
+}
+
+// 播放会话独立于当前浏览页和窗口控件；关闭窗口后仍由应用实体持有。
+pub(super) struct PlaybackState {
+    pub(super) audio: Option<Arc<AudioPlayer>>,
+    pub(super) queue: Option<PlaybackQueue>,
+    pub(super) queue_generation: u64,
+    queue_play_pending: bool,
+    // 队列歌曲或播放顺序变化时递增；播放队列面板据此按需同步，不在每次渲染时复制队列。
+    pub(super) queue_version: u64,
+    pub(super) snapshot_queue_version: Option<u64>,
+    // loading 可在当前歌曲播放时预取；waiting 表示已到队尾，结果到达后需要续播。
+    pub(super) recommendation_loading: bool,
+    pub(super) waiting_for_recommendation: bool,
+    // 属于播放队列，不是当前页面表格中的行号。
+    pub(super) current_track: Option<usize>,
+    pub(super) load: PlaybackLoad,
+    // 表示音源已装入播放器；暂停时仍为 true，用于区分暂停与尚未开始/已经停止。
+    pub(super) started: bool,
+    pub(super) location: Option<PlaybackLocation>,
+    // 记录回退后实际采用的音质；用户偏好保存在 settings.playback_quality。
+    pub(super) active_quality: Quality,
+    pub(super) available_qualities: Vec<Quality>,
+    pub(super) position: Duration,
+    pub(super) shuffle: bool,
+    pub(super) repeat_mode: RepeatMode,
+    pub(super) pending_restore: Option<PersistedPlayback>,
+    pub(super) last_persisted_at: Instant,
+}
+
+impl PlaybackState {
+    pub(super) fn new(audio: Option<Arc<AudioPlayer>>, settings: &AppSettings) -> Self {
+        Self {
+            audio,
+            queue: None,
+            queue_generation: 0,
+            queue_play_pending: false,
+            queue_version: 0,
+            snapshot_queue_version: None,
+            recommendation_loading: false,
+            waiting_for_recommendation: false,
+            current_track: None,
+            load: PlaybackLoad::default(),
+            started: false,
+            location: None,
+            active_quality: settings.playback_quality,
+            available_qualities: Vec::new(),
+            position: Duration::ZERO,
+            shuffle: settings.shuffle,
+            repeat_mode: settings.repeat_mode,
+            pending_restore: settings.current_playback.clone(),
+            last_persisted_at: Instant::now(),
+        }
+    }
+
+    pub(super) fn take_played_playlist(&mut self, elapsed: Duration) -> Option<UserPlaylistId> {
+        if elapsed.is_zero() || !std::mem::take(&mut self.queue_play_pending) {
+            return None;
+        }
+        let queue = self.queue.as_ref()?;
+        (!queue.modified).then(|| queue.playlist_id.clone())
+    }
+
+    fn end_source(&mut self, _played: Duration, _end: SourceEnd) {
+        self.started = false;
+    }
+
+    pub(super) fn replace_queue(&mut self, queue: PlaybackQueue) -> u64 {
+        // 队列补全与音源加载有不同的寿命；换队列不代替随后 start_playback 的音源失效。
+        self.queue_generation = self.queue_generation.wrapping_add(1);
+        self.recommendation_loading = false;
+        self.waiting_for_recommendation = false;
+        self.queue = Some(queue);
+        self.queue_play_pending = true;
+        self.queue_version = self.queue_version.wrapping_add(1);
+        self.queue_generation
+    }
+
+    pub(super) fn restore_queue(
+        &mut self,
+        restore: PersistedPlayback,
+    ) -> Option<(usize, Duration)> {
+        let index = restore
+            .queue_tracks
+            .iter()
+            .position(|track| track.mid == restore.track_mid)?;
+        let resume_at = restore.resume_position(restore.queue_tracks[index].duration_seconds);
+        let shuffle_order = restore.queue_shuffle_order.filter(|order| {
+            if order.len() != restore.queue_tracks.len() {
+                return false;
+            }
+            let mut seen = vec![false; order.len()];
+            for &index in order {
+                if index >= seen.len() || seen[index] {
+                    return false;
+                }
+                seen[index] = true;
+            }
+            true
+        });
+        let mut queue = PlaybackQueue {
+            playlist_id: restore.playlist_id,
+            tracks: restore.queue_tracks,
+            modified: restore.queue_modified,
+            continuation: restore.queue_continuation,
+            shuffle_order,
+        };
+        queue.set_shuffle(self.shuffle, Some(index));
+        self.pending_restore = None;
+        self.replace_queue(queue);
+        Some((index, resume_at))
+    }
+
+    pub(super) fn track(&self) -> Option<&Track> {
+        self.track_arc().map(Arc::as_ref)
+    }
+
+    pub(super) fn track_arc(&self) -> Option<&Arc<Track>> {
+        self.queue.as_ref()?.tracks.get(self.current_track?)
+    }
+
+    pub(super) fn playback_indices_in(
+        &self,
+        tracks: &[Arc<Track>],
+    ) -> (Option<usize>, Option<usize>) {
+        let Some(queue) = &self.queue else {
+            return (None, None);
+        };
+        queue.playback_indices_in(
+            tracks,
+            self.current_track,
+            self.load.track.map(|track| track.index),
+        )
+    }
+
+    pub(super) fn set_shuffle(&mut self, enabled: bool) {
+        self.shuffle = enabled;
+        if let Some(queue) = &mut self.queue {
+            let shuffled = queue.shuffle_order.is_some();
+            queue.set_shuffle(enabled, self.current_track);
+            if queue.shuffle_order.is_some() != shuffled {
+                self.queue_version = self.queue_version.wrapping_add(1);
+            }
+        }
+    }
+
+    pub(super) fn next_track(&self, automatic: bool) -> Option<usize> {
+        let index = self.current_track?;
+        let queue = self.queue.as_ref()?;
+        queue.tracks.get(index)?;
+        if automatic && self.repeat_mode == RepeatMode::One {
+            return Some(index);
+        }
+        let can_extend = queue
+            .continuation
+            .is_some_and(PersistedQueueContinuation::can_load_more);
+        queue.adjacent_index(index, 1, self.repeat_mode == RepeatMode::All && !can_extend)
+    }
+
+    pub(super) fn previous_track(&self) -> Option<usize> {
+        let index = self.current_track?;
+        let queue = self.queue.as_ref()?;
+        queue.tracks.get(index)?;
+        if self.position >= Duration::from_secs(3) {
+            return Some(index);
+        }
+        queue.adjacent_index(index, -1, self.repeat_mode == RepeatMode::All)
+    }
+
+    pub(super) fn duration(&self) -> Option<Duration> {
+        self.track()
+            .map(|track| Duration::from_secs(track.duration_seconds))
+    }
+
+    pub(super) fn is_advancing(&self) -> bool {
+        self.started
+            && self.load.track.is_none()
+            && self.audio.as_deref().is_some_and(AudioPlayer::is_playing)
+    }
+
+    pub(super) fn snapshot_position_ms(&mut self) -> u64 {
+        // 加载/停止时设备时钟可能仍属于上一音源；保存显式位置，不能用设备位置覆盖。
+        if self.load.track.is_none()
+            && self.started
+            && let Some(audio) = &self.audio
+        {
+            self.position = audio.position();
+        }
+        self.position.as_millis().min(u64::MAX as u128) as u64
+    }
+
+    pub(super) fn snapshot(&mut self, account_id: u64) -> Option<PersistedPlayback> {
+        let position_ms = self.snapshot_position_ms();
+        let queue = self.queue.as_ref()?;
+        let track = queue.tracks.get(self.current_track?)?;
+        self.snapshot_queue_version = Some(self.queue_version);
+        Some(PersistedPlayback {
+            account_id,
+            playlist_id: queue.playlist_id.clone(),
+            track_mid: track.mid.clone(),
+            position_ms,
+            queue_tracks: queue.tracks.clone(),
+            queue_modified: queue.modified,
+            queue_continuation: queue.continuation,
+            queue_shuffle_order: queue.shuffle_order.clone(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LoadingTrack {
+    // 属于播放队列，不是当前页面表格中的行号。
+    pub(super) index: usize,
+    // 加载中再次切换音质时沿用原来的播放意图，此时不能从已停止的音频设备推断。
+    pub(super) autoplay: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PlaybackLoad {
+    generation: u64,
+    pub(super) cancel: CancellationToken,
+    presentation: Option<(Instant, oneshot::Sender<()>)>,
+    pub(super) track: Option<LoadingTrack>,
+    pub(super) loading_qualities: bool,
+}
+
+impl PlaybackLoad {
+    // 停止和退出需要先失效，再停止设备，最后清除加载标记。
+    pub(super) fn invalidate(&mut self) -> u64 {
+        std::mem::take(&mut self.cancel).cancel();
+        self.loading_qualities = false;
+        self.presentation = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    pub(super) fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+
+    pub(super) fn start(
+        &mut self,
+        index: usize,
+        autoplay: bool,
+        now: Instant,
+    ) -> (u64, oneshot::Receiver<()>) {
+        let generation = self.invalidate();
+        self.track = Some(LoadingTrack { index, autoplay });
+        let (ready, presented) = oneshot::channel();
+        self.presentation = Some((now + TRACK_PRESENTATION_TIMEOUT, ready));
+        (generation, presented)
+    }
+
+    pub(super) fn pending_presentation(&self) -> Option<(u64, Instant)> {
+        self.presentation
+            .as_ref()
+            .map(|(deadline, _)| (self.generation, *deadline))
+    }
+
+    pub(super) fn present(&mut self, generation: u64) {
+        if self.is_current(generation)
+            && let Some((_, ready)) = self.presentation.take()
+        {
+            let _ = ready.send(());
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        // 保留版本，不能用 Default 重置；重新登录后的新请求仍须排除退出前的结果。
+        self.track = None;
+    }
+}
+
+impl Playback {
+    pub(super) fn cancel_history_sync(&mut self) {}
+
+    pub(super) fn report_recent_play(&mut self, _elapsed: Duration) {}
+
+    fn stop_source(&mut self, end: SourceEnd) {
+        let played = self
+            .state
+            .audio
+            .as_deref()
+            .map(AudioPlayer::stop)
+            .unwrap_or_default();
+        self.state.end_source(played, end);
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.state.load.invalidate();
+        self.stop_source(SourceEnd::Finish);
+        self.state.audio.take();
+    }
+
+    pub(super) fn start_playback(
+        &mut self,
+        index: usize,
+        resume_at: Duration,
+        reload_quality: Option<Quality>,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(credential) = self.account.read(cx).credential.clone() else {
+            self.notify_error("请先登录 Apple Music", cx);
+            cx.notify();
+            return;
+        };
+        let Some(track) = self
+            .state
+            .queue
+            .as_ref()
+            .and_then(|queue| queue.tracks.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(audio_cache) = self.audio_cache.clone() else {
+            self.notify_error("音频缓存不可用，无法创建播放流", cx);
+            cx.notify();
+            return;
+        };
+        if self.state.audio.is_none() {
+            self.notify_error("没有可用的音频输出设备", cx);
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.protocol_client.clone() else {
+            self.notify_error("Apple Music客户端不可用", cx);
+            cx.notify();
+            return;
+        };
+
+        let desired_quality = if let Some(quality) = reload_quality {
+            self.stop_source(SourceEnd::Reload);
+            quality
+        } else {
+            self.stop_source(SourceEnd::Finish);
+            self.preferences.read(cx).settings.playback_quality
+        };
+        let same_track = (self.state.current_track == Some(index)
+            && self.state.load.track.is_some())
+            || self
+                .state
+                .location
+                .as_ref()
+                .is_some_and(|location| location.track_mid == track.mid);
+        if !same_track {
+            self.state.available_qualities.clear();
+            cx.emit(PlaybackEvent::CloseQualityMenu);
+        }
+        let reused_options = self
+            .state
+            .location
+            .as_ref()
+            .filter(|location| location.track_mid == track.mid)
+            .map(|location| location.options.clone())
+            .unwrap_or_default();
+
+        let current_is_same_track = self
+            .state
+            .track()
+            .is_some_and(|current| current.mid == track.mid);
+        let playback = cx.weak_entity();
+        self.lyrics.update(cx, |lyrics, cx| {
+            lyrics.ensure_track_lyrics(
+                client.clone(),
+                credential.clone(),
+                track.clone(),
+                current_is_same_track,
+                playback,
+                cx,
+            );
+        });
+        let (generation, presentation) =
+            self.state
+                .load
+                .start(index, autoplay, cx.background_executor().now());
+        self.state.current_track = Some(index);
+        self.state.set_shuffle(self.state.shuffle);
+        self.wake_playback_tick();
+        self.state.position = resume_at;
+        cx.emit(PlaybackEvent::TrackStarted {
+            mid: track.mid.clone(),
+            duration: Duration::from_secs(track.duration_seconds),
+            position: resume_at,
+            generation,
+        });
+        self.state.waiting_for_recommendation = false;
+        self.persist_current_playback(cx);
+
+        #[cfg(target_os = "linux")]
+        self.sync_mpris(!same_track && !resume_at.is_zero(), cx);
+        #[cfg(target_os = "linux")]
+        self.sync_inhibit();
+        cx.notify();
+        self.maybe_load_queue_recommendations(false, cx);
+
+        let track_title = track.title.clone();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let cancel = self.state.load.cancel.clone();
+        drop(RUNTIME.spawn(async move {
+            let result = prepare_playback(
+                &audio_cache,
+                &client,
+                &credential,
+                &track,
+                desired_quality,
+                resume_at,
+                reused_options,
+                &sender,
+                &cancel,
+            )
+            .await;
+            if !cancel.is_cancelled() {
+                let _ = sender.send(PlaybackLoadEvent::Finished(result)).await;
+            }
+        }));
+
+        cx.spawn(async move |this, cx| {
+            let mut presentation = Some(presentation);
+            while let Some(event) = receiver.recv().await {
+                let finished = matches!(&event, PlaybackLoadEvent::Finished(_));
+                if finished
+                    && let Some(presented) = presentation.take()
+                    && presented.await.is_err()
+                {
+                    break;
+                }
+                #[cfg(target_os = "linux")]
+                let seeked = matches!(&event, PlaybackLoadEvent::Finished(Ok(_)));
+                let _ = this.update(cx, |this, cx| {
+                    // 切歌、切音质或停止后，旧任务仍可能发来结果；不能据此替换当前音源。
+                    if !this.state.load.is_current(generation) {
+                        return;
+                    }
+                    match event {
+                        // 保留有界通道中的事件，以及下方的列表同步和界面通知。
+                        PlaybackLoadEvent::ResolvingOptions => {}
+                        PlaybackLoadEvent::Options(available_qualities) => {
+                            this.state.available_qualities = available_qualities;
+                        }
+                        PlaybackLoadEvent::Finished(result) => {
+                            this.state.load.clear();
+                            let playback_result = match result {
+                                Ok((playback, location, available_qualities)) => {
+                                    let quality = location.quality;
+                                    this.state.location = Some(location);
+                                    this.state.active_quality = quality;
+                                    this.state.available_qualities = available_qualities;
+                                    this.state
+                                        .audio
+                                        .as_ref()
+                                        .context("音频输出设备不可用")
+                                        .and_then(|audio| audio.replace(playback, autoplay))
+                                        .map_err(|error| {
+                                            format!("播放歌曲“{}”失败：{error:#}", track_title)
+                                        })
+                                }
+                                Err(error) => {
+                                    Err(format!("获取歌曲“{}”失败：{error:#}", track_title))
+                                }
+                            };
+                            match playback_result {
+                                Ok(()) => {
+                                    if let Some(audio) = &this.state.audio {
+                                        audio.set_volume(this.preferences.read(cx).settings.volume);
+                                    }
+                                    this.state.started = true;
+                                    this.wake_playback_tick();
+                                }
+                                Err(error) => {
+                                    this.notify_error(error, cx);
+                                    this.play_next(false, cx);
+                                }
+                            }
+                        }
+                    }
+
+                    #[cfg(target_os = "linux")]
+                    if finished {
+                        this.sync_mpris(seeked, cx);
+                        this.sync_inhibit();
+                    }
+                    cx.notify();
+                });
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if self.state.load.track.is_some() {
+            return;
+        }
+        let Some(index) = self.state.current_track else {
+            cx.emit(PlaybackEvent::PlayBrowsedTrack);
+            return;
+        };
+        let Some(audio) = &self.state.audio else {
+            return;
+        };
+        if !self.state.started || audio.is_empty() {
+            self.start_playback(index, Duration::ZERO, None, true, cx);
+            return;
+        }
+        audio.toggle();
+        self.wake_playback_tick();
+        self.persist_current_playback(cx);
+
+        #[cfg(target_os = "linux")]
+        self.sync_mpris(false, cx);
+        #[cfg(target_os = "linux")]
+        self.sync_inhibit();
+        cx.notify();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn play(&mut self, cx: &mut Context<Self>) {
+        if self.state.load.track.is_some() {
+            return;
+        }
+        let Some(index) = self.state.current_track else {
+            cx.emit(PlaybackEvent::PlayBrowsedTrack);
+            return;
+        };
+        let Some(audio) = &self.state.audio else {
+            return;
+        };
+        if !self.state.started || audio.is_empty() {
+            self.start_playback(index, Duration::ZERO, None, true, cx);
+        } else if !audio.is_playing() {
+            self.toggle_playback(cx);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn pause_playback(&mut self, cx: &mut Context<Self>) {
+        if self.state.load.track.is_none()
+            && self
+                .state
+                .audio
+                .as_deref()
+                .is_some_and(AudioPlayer::is_playing)
+        {
+            self.toggle_playback(cx);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        if self.state.current_track.is_none() {
+            return;
+        }
+        self.state.load.invalidate();
+        self.stop_source(SourceEnd::Finish);
+        self.state.load.clear();
+        self.wake_playback_tick();
+        self.state.position = Duration::ZERO;
+        cx.emit(PlaybackEvent::Stopped);
+        self.persist_current_playback(cx);
+
+        self.sync_mpris(false, cx);
+        self.sync_inhibit();
+        cx.notify();
+    }
+
+    pub(super) fn seek_to(&mut self, target: Duration, cx: &mut Context<Self>) {
+        let Some(index) = self.state.current_track else {
+            return;
+        };
+        let target = self
+            .state
+            .duration()
+            .map_or(target, |duration| target.min(duration));
+        let autoplay = self
+            .state
+            .audio
+            .as_deref()
+            .is_some_and(AudioPlayer::is_playing);
+        self.start_playback(index, target, Some(self.state.active_quality), autoplay, cx);
+        #[cfg(target_os = "linux")]
+        self.sync_mpris(true, cx);
+        #[cfg(target_os = "linux")]
+        self.sync_inhibit();
+    }
+
+    pub(super) fn seek_by_shortcut(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.state.load.track.is_some() || !self.state.started {
+            return;
+        }
+        let Some(duration) = self.state.duration() else {
+            return;
+        };
+        let position = self
+            .state
+            .audio
+            .as_deref()
+            .map_or(self.state.position, AudioPlayer::position);
+        let step = Duration::from_secs(5);
+        let target = if forward {
+            position
+                .saturating_add(step)
+                .min(duration.saturating_sub(Duration::from_millis(1)))
+        } else {
+            position.saturating_sub(step)
+        };
+        if target != position {
+            self.seek_to(target, cx);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn seek_by(&mut self, offset_micros: i64, cx: &mut Context<Self>) {
+        if self.state.load.track.is_some() || !self.state.started {
+            return;
+        }
+        let Some(duration) = self.state.duration() else {
+            return;
+        };
+        let position = self
+            .state
+            .audio
+            .as_deref()
+            .map(AudioPlayer::position)
+            .unwrap_or(self.state.position);
+        let target_micros = duration_micros(position) as i128 + offset_micros as i128;
+        let target_micros = target_micros.clamp(0, i64::MAX as i128) as i64;
+        if target_micros >= duration_micros(duration) {
+            self.play_next(false, cx);
+        } else {
+            self.seek_to(Duration::from_micros(target_micros as u64), cx);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn set_mpris_position(
+        &mut self,
+        track_id: &str,
+        position_micros: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.load.track.is_some() || !self.state.started {
+            return;
+        }
+        let Some(track) = self.state.track() else {
+            return;
+        };
+        if track_id != mpris_track_id(&track.mid) || position_micros < 0 {
+            return;
+        }
+        let duration_micros = track
+            .duration_seconds
+            .saturating_mul(1_000_000)
+            .min(i64::MAX as u64) as i64;
+        if position_micros >= duration_micros {
+            return;
+        }
+        self.seek_to(Duration::from_micros(position_micros as u64), cx);
+    }
+
+    pub(super) fn play_previous(&mut self, cx: &mut Context<Self>) {
+        let Some(previous) = self.state.previous_track() else {
+            return;
+        };
+        if self.state.position >= Duration::from_secs(3) {
+            self.seek_to(Duration::ZERO, cx);
+            return;
+        }
+        self.start_playback(previous, Duration::ZERO, None, true, cx);
+    }
+
+    pub(super) fn play_next(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        if self.state.current_track.is_none() {
+            return;
+        }
+        let continuation = self
+            .state
+            .queue
+            .as_ref()
+            .and_then(|queue| queue.continuation);
+        let can_extend = continuation.is_some_and(PersistedQueueContinuation::can_load_more);
+        if let Some(next) = self.state.next_track(automatic) {
+            self.start_playback(next, Duration::ZERO, None, true, cx);
+            return;
+        }
+
+        self.state.load.invalidate();
+        self.stop_source(SourceEnd::Finish);
+        self.state.load.clear();
+        self.wake_playback_tick();
+        if can_extend {
+            self.state.waiting_for_recommendation = true;
+            self.maybe_load_queue_recommendations(true, cx);
+        } else {
+            self.state.position = self.state.duration().unwrap_or_default();
+        }
+        self.persist_current_playback(cx);
+        #[cfg(target_os = "linux")]
+        self.sync_mpris(false, cx);
+        #[cfg(target_os = "linux")]
+        self.sync_inhibit();
+        cx.notify();
+    }
+
+    pub(super) fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        let volume = volume.clamp(0., 1.);
+        if self.preferences.read(cx).settings.volume == volume {
+            return;
+        }
+        self.preferences.update(cx, |preferences, _| {
+            preferences.settings.volume = volume;
+            if volume > 0. {
+                preferences.settings.last_nonzero_volume = volume;
+            }
+        });
+        if let Some(audio) = &self.state.audio {
+            audio.set_volume(volume);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(mpris) = &self.mpris {
+            mpris.update_volume(volume);
+        }
+    }
+
+    pub(super) fn load_quality_options(&mut self, cx: &mut Context<Self>) {
+        if self.state.load.loading_qualities || self.state.load.track.is_some() {
+            return;
+        }
+        let Some(track) = self.state.track_arc().cloned() else {
+            return;
+        };
+        if !self
+            .state
+            .location
+            .as_ref()
+            .is_some_and(|location| location.track_mid == track.mid && location.options.is_empty())
+        {
+            return;
+        }
+        let (Some(client), Some(credential)) = (
+            self.protocol_client.clone(),
+            self.account.read(cx).credential.clone(),
+        ) else {
+            return;
+        };
+        let generation = self.state.load.generation;
+        self.state.load.loading_qualities = true;
+        let task = RUNTIME.spawn(async move { client.playback_options(&credential, &track).await });
+        cx.spawn(async move |this, cx| {
+            let result = task
+                .await
+                .context("音质查询任务异常退出")
+                .and_then(|result| result);
+            let _ = this.update(cx, |this, cx| {
+                if !this.state.load.is_current(generation) {
+                    return;
+                }
+                this.state.load.loading_qualities = false;
+                let Some(location) = &mut this.state.location else {
+                    return;
+                };
+                let result = match result {
+                    Ok(options) if !options.is_empty() => {
+                        this.state.available_qualities =
+                            options.iter().map(|option| option.quality).collect();
+                        location.options = options.into();
+                        Ok(())
+                    }
+                    Ok(_) => Err("Apple Music没有返回当前账号可播放的音质".to_owned()),
+                    Err(error) => Err(format!("获取可用音质失败：{error:#}")),
+                };
+                cx.emit(PlaybackEvent::QualityOptionsLoaded(result));
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn set_playback_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
+        if !self.state.available_qualities.contains(&quality) {
+            return;
+        }
+        cx.emit(PlaybackEvent::CloseQualityMenu);
+        if self.preferences.read(cx).settings.playback_quality != quality {
+            self.preferences.update(cx, |preferences, cx| {
+                preferences.settings.playback_quality = quality;
+                cx.notify();
+            });
+            self.preferences.read(cx).save();
+        }
+        if self.state.active_quality == quality {
+            cx.notify();
+            return;
+        }
+        let Some(index) = self.state.current_track else {
+            cx.notify();
+            return;
+        };
+        let (autoplay, resume_at) = if let Some(loading) = self.state.load.track {
+            (loading.autoplay, self.state.position)
+        } else if let Some(audio) = &self.state.audio {
+            (audio.is_playing(), audio.position())
+        } else {
+            (false, self.state.position)
+        };
+        self.start_playback(index, resume_at, Some(quality), autoplay, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_playback_state_end_source_clears_started() {
+        let mut state = PlaybackState::new(None, &AppSettings::default());
+        state.started = true;
+        state.end_source(Duration::from_secs(5), SourceEnd::Reload);
+        assert!(!state.started);
+        state.started = true;
+        state.end_source(Duration::from_secs(10), SourceEnd::Finish);
+        assert!(!state.started);
+    }
+}
