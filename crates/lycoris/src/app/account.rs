@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use gpui::{prelude::*, *};
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use lycoris_api::{
     AppleAccountSummary, CredentialSession, LoginEvent, LoginPromptChannel, ProtocolClient,
@@ -53,27 +53,57 @@ struct LoginInputs {
 }
 
 impl LoginInputs {
-    fn new(window: &mut Window, cx: &mut App) -> Self {
+    fn new(existing: Option<&LoginInputs>, window: &mut Window, cx: &mut App) -> Self {
+        let apple_id_val = existing
+            .map(|i| i.apple_id.read(cx).value().to_string())
+            .unwrap_or_default();
+        let password_val = existing
+            .map(|i| i.password.read(cx).value().to_string())
+            .unwrap_or_default();
+        let two_fa_val = existing
+            .map(|i| i.two_fa_code.read(cx).value().to_string())
+            .unwrap_or_default();
+        let store_id_val = existing
+            .map(|i| i.store_apple_id.read(cx).value().to_string())
+            .unwrap_or_default();
+        let store_pw_val = existing
+            .map(|i| i.store_password.read(cx).value().to_string())
+            .unwrap_or_default();
+        let token_val = existing
+            .map(|i| i.music_token.read(cx).value().to_string())
+            .unwrap_or_default();
         Self {
-            apple_id: cx.new(|cx| InputState::new(window, cx).placeholder("Apple ID 邮箱")),
+            apple_id: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Apple ID 邮箱")
+                    .default_value(apple_id_val)
+            }),
             password: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Apple ID 密码")
                     .masked(true)
+                    .default_value(password_val)
             }),
             two_fa_code: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("输入受信任设备收到的 6 位验证码")
+                InputState::new(window, cx)
+                    .placeholder("输入受信任设备收到的 6 位验证码")
+                    .default_value(two_fa_val)
             }),
             store_apple_id: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("媒体与购买项目 Apple ID（可选）")
+                InputState::new(window, cx)
+                    .placeholder("媒体与购买项目 Apple ID（可选）")
+                    .default_value(store_id_val)
             }),
             store_password: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("媒体与购买项目密码")
                     .masked(true)
+                    .default_value(store_pw_val)
             }),
             music_token: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("粘贴来自 music.apple.com 的 media-user-token")
+                InputState::new(window, cx)
+                    .placeholder("粘贴来自 music.apple.com 的 media-user-token")
+                    .default_value(token_val)
             }),
         }
     }
@@ -91,6 +121,7 @@ pub(super) struct Account {
     login_step: LoginStep,
     prompt_channel: Option<LoginPromptChannel>,
     inputs: Option<LoginInputs>,
+    _window_subscriptions: Vec<Subscription>,
     login_task: Option<tokio::task::AbortHandle>,
 }
 
@@ -107,6 +138,7 @@ impl Default for Account {
             login_step: LoginStep::Credentials,
             prompt_channel: None,
             inputs: None,
+            _window_subscriptions: Vec::new(),
             login_task: None,
         }
     }
@@ -149,10 +181,76 @@ impl Account {
         }
     }
 
-    fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inputs.is_none() {
-            self.inputs = Some(LoginInputs::new(window, cx));
-        }
+    pub(super) fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let inputs = LoginInputs::new(self.inputs.as_ref(), window, cx);
+        let password_input = inputs.password.clone();
+        let store_pw_input = inputs.store_password.clone();
+        self._window_subscriptions = vec![
+            cx.subscribe_in(&inputs.apple_id, window, move |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    if password_input.read(cx).value().is_empty() {
+                        password_input.update(cx, |input, cx| input.focus(window, cx));
+                    } else {
+                        this.submit_apple_id_login(cx);
+                    }
+                }
+            }),
+            cx.subscribe_in(&inputs.password, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_apple_id_login(cx);
+                }
+            }),
+            cx.subscribe_in(&inputs.two_fa_code, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_two_fa(cx);
+                }
+            }),
+            cx.subscribe_in(
+                &inputs.store_apple_id,
+                window,
+                move |this, _, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        if store_pw_input.read(cx).value().is_empty() {
+                            store_pw_input.update(cx, |input, cx| input.focus(window, cx));
+                        } else {
+                            this.submit_store_credentials(false, cx);
+                        }
+                    }
+                },
+            ),
+            cx.subscribe_in(&inputs.store_password, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_store_credentials(false, cx);
+                }
+            }),
+            cx.subscribe_in(&inputs.music_token, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_token_login(cx);
+                }
+            }),
+        ];
+        self.inputs = Some(inputs);
+    }
+
+    #[cfg(test)]
+    pub(super) fn apple_id_value(&self, cx: &App) -> String {
+        self.inputs
+            .as_ref()
+            .map(|inputs| inputs.apple_id.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn password_value(&self, cx: &App) -> String {
+        self.inputs
+            .as_ref()
+            .map(|inputs| inputs.password.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn message(&self) -> &str {
+        &self.message
     }
 }
 
@@ -585,9 +683,7 @@ impl LyruneView {
         cx.notify();
     }
 
-    pub(super) fn render_login(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.account
-            .update(cx, |account, cx| account.ensure_inputs(window, cx));
+    pub(super) fn render_login(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let scale = text_scale(cx);
         let theme = cx.theme().clone();
         let account = self.account.read(cx);
@@ -597,7 +693,9 @@ impl LyruneView {
         let step = account.login_step;
         let message = account.message.clone();
 
-        let inputs = account.inputs.as_ref().expect("login inputs initialized");
+        let Some(inputs) = account.inputs.as_ref() else {
+            return div().size_full().bg(theme.background).into_any_element();
+        };
         let apple_id_input = inputs.apple_id.clone();
         let password_input = inputs.password.clone();
         let two_fa_input = inputs.two_fa_code.clone();
@@ -623,20 +721,51 @@ impl LyruneView {
                 (LoginMethod::AppleId, LoginStep::Credentials) => v_flex()
                     .w_full()
                     .gap_3()
-                    .child(Input::new(&apple_id_input).disabled(busy))
-                    .child(Input::new(&password_input).disabled(busy))
                     .child(
-                        Button::new("apple-id-submit")
-                            .sized_label("使用 Apple ID 登录", TEXT_SM * scale.body)
-                            .primary()
+                        div()
+                            .debug_selector(|| "login-apple-id-input".into())
                             .w_full()
-                            .h(px(40.))
-                            .loading(busy)
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.account
-                                    .update(cx, |account, cx| account.submit_apple_id_login(cx));
-                            })),
+                            .child(Input::new(&apple_id_input).disabled(busy)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "login-password-input".into())
+                            .w_full()
+                            .child(Input::new(&password_input).disabled(busy)),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                Button::new("apple-id-submit")
+                                    .debug_selector(|| "login-apple-id-submit".into())
+                                    .sized_label("使用 Apple ID 登录", TEXT_SM * scale.body)
+                                    .primary()
+                                    .flex_1()
+                                    .h(px(40.))
+                                    .loading(busy)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.account.update(cx, |account, cx| {
+                                            account.submit_apple_id_login(cx)
+                                        });
+                                    })),
+                            )
+                            .when(busy, |this| {
+                                this.child(
+                                    Button::new("apple-id-cancel")
+                                        .debug_selector(|| "login-cancel".into())
+                                        .sized_label("取消", TEXT_SM * scale.body)
+                                        .ghost()
+                                        .h(px(40.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.account.update(cx, |account, cx| {
+                                                account.cancel_login(cx)
+                                            });
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -715,19 +844,45 @@ impl LyruneView {
                 (LoginMethod::MusicToken, _) => v_flex()
                     .w_full()
                     .gap_3()
-                    .child(Input::new(&token_input).disabled(busy))
                     .child(
-                        Button::new("token-submit")
-                            .sized_label("使用 Token 登录", TEXT_SM * scale.body)
-                            .primary()
+                        div()
+                            .debug_selector(|| "login-token-input".into())
                             .w_full()
-                            .h(px(40.))
-                            .loading(busy)
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.account
-                                    .update(cx, |account, cx| account.submit_token_login(cx));
-                            })),
+                            .child(Input::new(&token_input).disabled(busy)),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                Button::new("token-submit")
+                                    .debug_selector(|| "login-token-submit".into())
+                                    .sized_label("使用 Token 登录", TEXT_SM * scale.body)
+                                    .primary()
+                                    .flex_1()
+                                    .h(px(40.))
+                                    .loading(busy)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.account.update(cx, |account, cx| {
+                                            account.submit_token_login(cx)
+                                        });
+                                    })),
+                            )
+                            .when(busy, |this| {
+                                this.child(
+                                    Button::new("token-cancel")
+                                        .debug_selector(|| "login-cancel".into())
+                                        .sized_label("取消", TEXT_SM * scale.body)
+                                        .ghost()
+                                        .h(px(40.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.account.update(cx, |account, cx| {
+                                                account.cancel_login(cx)
+                                            });
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -806,6 +961,7 @@ impl LyruneView {
                             .border_color(theme.border)
                             .child(
                                 Button::new("switch-login-method")
+                                    .debug_selector(|| "login-switch-method".into())
                                     .sized_label(
                                         match method {
                                             LoginMethod::AppleId => "改用 media-user-token 快捷登录",
@@ -815,7 +971,7 @@ impl LyruneView {
                                     )
                                     .ghost()
                                     .small()
-                                    .disabled(restoring || busy)
+                                    .disabled(restoring)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let next = match method {
                                             LoginMethod::AppleId => LoginMethod::MusicToken,

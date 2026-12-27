@@ -270,7 +270,18 @@ pub async fn run_apple_id_login(
                 }
             },
             Err(error) => {
-                let _ = events.send(LoginEvent::Failed(format!("Apple ID 登录失败：{error}")));
+                let raw = error.to_string();
+                let hint = if raw.contains("-22406")
+                    || raw.contains("-29004")
+                    || raw.contains("-80009")
+                    || raw.contains("503")
+                    || raw.contains("anisette")
+                {
+                    "（Apple 设备验证服务暂时拒绝或不可用，可稍后重试、配置 AM_ANISETTE_URL，或点击下方「改用 media-user-token 快捷登录」）"
+                } else {
+                    ""
+                };
+                let _ = events.send(LoginEvent::Failed(format!("Apple ID 登录失败：{raw}{hint}")));
             }
         }
     });

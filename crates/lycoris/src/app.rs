@@ -403,6 +403,8 @@ impl LyruneView {
             self.notifications = cx.new(|cx| NotificationList::new(window, cx));
         }
         self.window_handle = window.window_handle();
+        self.account
+            .update(cx, |account, cx| account.attach_window(window, cx));
         self.browser
             .update(cx, |browser, cx| browser.attach_window(window, cx));
         Theme::global_mut(cx).notification.margins.bottom = px(PLAYER_BAR_HEIGHT + 16.);
@@ -632,7 +634,7 @@ impl LyruneView {
         );
         self.notify_status(
             Notification::new()
-                .message(format!("发现 Lyrune 新版本 v{}", update.version))
+                .message(format!("发现 Lycoris 新版本 v{}", update.version))
                 .w(px(320.))
                 .mx_auto()
                 .action(move |_, _, cx| {
@@ -1123,14 +1125,16 @@ impl Render for LyruneView {
 
         let expansion_progress = self.lyrics_expansion_progress(window, cx);
         let (waiting, small_cover) = self.sync_track_presentation(window, cx);
+        let signed_in = self.account.read(cx).state == AccountState::SignedIn;
         // 自己持有通知列表，使其继续位于歌词之上、延后绘制的菜单之下。
+        // 仅在登录后的侧边栏布局中需要向左补偿半个侧栏宽度，登录页保持居中。
         let notification_layer = div()
             .absolute()
             .top_0()
-            .left(px(-42.))
+            .left(if signed_in { px(-42.) } else { px(0.) })
             .size_full()
             .child(self.notifications.clone());
-        if self.account.read(cx).state == AccountState::SignedIn {
+        if signed_in {
             div()
                 .relative()
                 .size_full()
@@ -1178,6 +1182,24 @@ impl Render for LyruneView {
                 .size_full()
                 .track_focus(&self.window_focus)
                 .child(self.render_login(window, cx))
+                .when(client_decorations, |this| {
+                    this.child(
+                        div()
+                            .id("login-window-drag-bar")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(WINDOW_CONTROL_TOP + WINDOW_CONTROL_SIZE + 8.))
+                            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                                if event.click_count == 2 {
+                                    window.zoom_window();
+                                } else {
+                                    window.start_window_move();
+                                }
+                            }),
+                    )
+                })
                 .child(notification_layer)
                 .when(client_decorations, |this| {
                     let foreground = cx.theme().foreground;

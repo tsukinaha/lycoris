@@ -1514,3 +1514,140 @@ fn test_daily_queue_refresh() {
         None
     );
 }
+
+#[gpui::test]
+fn test_login_screen_clicks_and_inputs_work(cx: &mut TestAppContext) {
+    use gpui::{Decorations, Tiling, VisualContext as _, size};
+    use gpui_component::Root;
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        gpui_base::set_smooth_scrolling(true, cx);
+    });
+
+    let view_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<super::LyruneView>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let view_slot_clone = view_slot.clone();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let settings = AppSettings::default();
+        let fonts = AppFonts {
+            ui: font("sans-serif"),
+            monospace: font("monospace"),
+            lyrics: font("sans-serif"),
+        };
+        let view = cx.new(|cx| super::LyruneView::new(window, settings, fonts, cx));
+        *view_slot_clone.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let _ = root;
+    let view = view_slot.borrow_mut().take().unwrap();
+    let window_handle = cx.window_handle();
+    cx.simulate_resize(size(px(1080.), px(760.)));
+    cx.simulate_window_decorations_change(
+        window_handle,
+        Decorations::Client {
+            tiling: Tiling::default(),
+        },
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.account.update(cx, |account, cx| {
+                account.state = super::account::AccountState::SignedOut;
+                cx.notify();
+            });
+            view.notify_error("检查更新失败：latest release did not redirect to a version tag", cx);
+        });
+        window.refresh();
+    });
+    cx.run_until_parked();
+
+    let apple_id_bounds = cx
+        .debug_bounds("login-apple-id-input")
+        .expect("apple id input bounds");
+    let switch_bounds = cx
+        .debug_bounds("login-switch-method")
+        .expect("switch method button bounds");
+    let submit_bounds = cx
+        .debug_bounds("login-apple-id-submit")
+        .expect("submit button bounds");
+
+    // 点击 Apple ID 输入框并输入，按回车自动聚焦密码框。
+    cx.simulate_click(apple_id_bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("test@example.com");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.account.read(cx).apple_id_value(cx)),
+        "test@example.com"
+    );
+
+    // 缺少密码时点击提交会给出提示。
+    cx.simulate_click(submit_bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.account.read(cx).message().to_owned()),
+        "请输入 Apple ID 和密码"
+    );
+
+    // 再次点击账号输入框按 Enter 跳转到密码框并输入密码。
+    cx.simulate_click(apple_id_bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("secret");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.account.read(cx).password_value(cx)),
+        "secret"
+    );
+
+    // 模拟重新绑定窗口（如关闭到托盘再打开）：输入内容保留且仍可交互。
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.attach_window(window, cx));
+        window.refresh();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.account.read(cx).apple_id_value(cx)),
+        "test@example.com"
+    );
+
+    // 模拟登录请求进行中：可以点击取消按钮恢复可编辑状态。
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.account.update(cx, |account, cx| {
+                account.state = super::account::AccountState::SigningIn;
+                cx.notify();
+            });
+        });
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let cancel_bounds = cx
+        .debug_bounds("login-cancel")
+        .expect("cancel button visible while signing in");
+    cx.simulate_click(cancel_bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.account.read(cx).state),
+        super::account::AccountState::SignedOut
+    );
+
+    // 即使处于登录请求中，也能直接点击切换到 media-user-token 快捷登录。
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.account.update(cx, |account, cx| {
+                account.state = super::account::AccountState::SigningIn;
+                cx.notify();
+            });
+        });
+        window.refresh();
+    });
+    cx.run_until_parked();
+    cx.simulate_click(switch_bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("login-token-input").is_some(),
+        "clicking switch method should switch to token login form"
+    );
+}

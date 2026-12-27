@@ -3,9 +3,10 @@ use std::sync::LazyLock;
 use anyhow::{Context as _, bail, ensure};
 
 const LATEST_RELEASE_URL: &str = "https://github.com/tsukinaha/lycoris/releases/latest";
+const RELEASES_INDEX_URL: &str = "https://github.com/tsukinaha/lycoris/releases";
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
-        .user_agent(concat!("lyrune/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("lycoris/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("create update check client")
@@ -27,7 +28,11 @@ pub async fn check() -> anyhow::Result<Option<AvailableUpdate>> {
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
-        .context("request latest release")?
+        .context("request latest release")?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let response = response
         .error_for_status()
         .context("latest release response")?;
     ensure!(
@@ -41,7 +46,9 @@ pub async fn check() -> anyhow::Result<Option<AvailableUpdate>> {
         .context("latest release response has no location")?
         .to_str()
         .context("decode latest release location")?;
-    let release = parse_latest_release(location)?;
+    let Some(release) = parse_latest_release(location)? else {
+        return Ok(None);
+    };
     if !is_newer_version(&release.version)? {
         return Ok(None);
     }
@@ -50,16 +57,19 @@ pub async fn check() -> anyhow::Result<Option<AvailableUpdate>> {
     }))
 }
 
-fn parse_latest_release(location: &str) -> anyhow::Result<Release> {
+fn parse_latest_release(location: &str) -> anyhow::Result<Option<Release>> {
+    if location == RELEASES_INDEX_URL || location == format!("{RELEASES_INDEX_URL}/") {
+        return Ok(None);
+    }
     let version = location
         .strip_prefix("https://github.com/tsukinaha/lycoris/releases/tag/v")
         .context("latest release did not redirect to a version tag")?;
     if version.is_empty() {
         bail!("latest release has no version");
     }
-    Ok(Release {
+    Ok(Some(Release {
         version: version.to_owned(),
-    })
+    }))
 }
 
 fn is_newer_version(version: &str) -> anyhow::Result<bool> {
@@ -85,14 +95,28 @@ mod tests {
     #[test]
     fn test_parse_latest_release() {
         let release = parse_latest_release("https://github.com/tsukinaha/lycoris/releases/tag/v1.6.0")
-            .expect("parse release redirect");
+            .expect("parse release redirect")
+            .expect("expected release");
         assert_eq!(release.version, "1.6.0");
+    }
+
+    #[test]
+    fn test_no_releases_yet_returns_none() {
+        for location in [
+            "https://github.com/tsukinaha/lycoris/releases",
+            "https://github.com/tsukinaha/lycoris/releases/",
+        ] {
+            assert!(
+                parse_latest_release(location)
+                    .expect("no releases should not error")
+                    .is_none()
+            );
+        }
     }
 
     #[test]
     fn test_invalid_release_redirect() {
         for location in [
-            "https://github.com/tsukinaha/lycoris/releases",
             "https://github.com/tsukinaha/lycoris/releases/tag/v",
             "https://github.com/other/lyrune/releases/tag/v1.6.0",
         ] {

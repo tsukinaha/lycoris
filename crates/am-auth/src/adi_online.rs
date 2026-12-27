@@ -263,7 +263,22 @@ fn load_or_provision(dir: &Path) -> Result<(Profile, Identity), String> {
         }
         (Some(identity), None) => provision(dir, Some(identity)),
         (None, Some(_)) => Err("adi.pb exists without identity.json".into()),
-        (None, None) => provision(dir, None),
+        (None, None) => {
+            let preferred = desired_gsa_platform();
+            match provision(dir, Some(Identity::new(preferred))) {
+                Ok(result) => Ok(result),
+                Err(err)
+                    if std::env::var_os("AM_GSA_ADI_PLATFORM").is_none()
+                        && preferred == ProfilePlatform::Windows
+                        && err.contains("HTTP 503") =>
+                {
+                    provision(dir, Some(Identity::new(ProfilePlatform::Mac))).map_err(|mac_err| {
+                        format!("{err} (mac fallback also failed: {mac_err})")
+                    })
+                }
+                Err(err) => Err(err),
+            }
+        }
     }
 }
 
@@ -649,6 +664,41 @@ fn store_request(
     http_plist(agent, url, body, headers)
 }
 
+fn summarize_http_error_body(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    let mut last_space = true;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+            }
+            c if in_tag => {
+                let _ = c;
+            }
+            c if c.is_whitespace() => {
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+            }
+            c => {
+                out.push(c);
+                last_space = false;
+            }
+        }
+        if out.len() >= 140 {
+            break;
+        }
+    }
+    out.trim().to_owned()
+}
+
 fn http_plist(
     agent: &ureq::Agent,
     url: &str,
@@ -656,39 +706,49 @@ fn http_plist(
     headers: &[(&'static str, String)],
 ) -> Result<plist::Value, String> {
     check_apple_url(url)?;
-    let mut req = if body.is_some() {
-        agent.post(url)
-    } else {
-        agent.get(url)
-    };
-    for (name, value) in headers {
-        req = req.set(name, value);
-    }
-    let response = match body {
-        Some(body) => req.send_bytes(body),
-        None => req.call(),
-    };
-    let response = match response {
-        Ok(r) => r,
-        Err(ureq::Error::Status(code, r)) => {
-            let mut text = String::new();
-            let _ = r.into_reader().take(512).read_to_string(&mut text);
-            return Err(format!(
-                "provisioning HTTP {code}: {}",
-                text.chars().take(200).collect::<String>()
-            ));
+    const RETRY_DELAYS_MS: &[u64] = &[400, 900];
+    let mut attempt = 0usize;
+    loop {
+        let mut req = if body.is_some() {
+            agent.post(url)
+        } else {
+            agent.get(url)
+        };
+        for (name, value) in headers {
+            req = req.set(name, value);
         }
-        Err(e) => return Err(format!("provisioning transport: {e}")),
-    };
-    if response.status() != 200 {
-        return Err(format!("provisioning HTTP {}", response.status()));
+        let response = match body {
+            Some(body) => req.send_bytes(body),
+            None => req.call(),
+        };
+        let response = match response {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) => {
+                if matches!(code, 502 | 503 | 504) && attempt < RETRY_DELAYS_MS.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                let mut text = String::new();
+                let _ = r.into_reader().take(512).read_to_string(&mut text);
+                let summary = summarize_http_error_body(&text);
+                if summary.is_empty() {
+                    return Err(format!("provisioning HTTP {code}"));
+                }
+                return Err(format!("provisioning HTTP {code}: {summary}"));
+            }
+            Err(e) => return Err(format!("provisioning transport: {e}")),
+        };
+        if response.status() != 200 {
+            return Err(format!("provisioning HTTP {}", response.status()));
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("provisioning read: {e}"))?;
+        return store_decode(&bytes);
     }
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("provisioning read: {e}"))?;
-    store_decode(&bytes)
 }
 
 /// The reference accepts only HTTPS hosts under `apple.com` without
@@ -923,5 +983,13 @@ mod tests {
         write_private(&path, b"second-complete").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"second-complete");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn summarize_http_error_body_strips_html_tags() {
+        let html = "<html>\n<head><title>503 Service Temporarily Unavailable</title></head>\n<body>\n<center><h1>503 Service Temporarily Unavailable</h1></center>\n<hr><center>Apple</center>\n</body>\n</html>";
+        let summary = summarize_http_error_body(html);
+        assert!(!summary.contains('<'));
+        assert!(summary.contains("503 Service Temporarily Unavailable"));
     }
 }
