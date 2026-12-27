@@ -1,0 +1,873 @@
+use anyhow::{Context as _, Result};
+use serde_json::{Value, json};
+
+use crate::account::CredentialSession;
+use crate::client::{ProtocolClient, extract_artwork_url, parse_track_item};
+use crate::models::{
+    PlaylistPage, RadarTrackPage, SearchArtist, SearchPage, Track, UserPlaylist, UserPlaylistId,
+    UserProfile,
+};
+
+impl ProtocolClient {
+    pub async fn logout(&self, credential: &CredentialSession) -> Result<()> {
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || credential.logout_persisted())
+            .await
+            .context("退出 Apple Music 登录任务异常退出")?
+    }
+
+    pub async fn validate_credential(&self, credential: &CredentialSession) -> Result<()> {
+        let client = self.clone();
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = client.catalog_get_json_blocking(&credential, "/v1/me/storefront")?;
+            Ok(())
+        })
+        .await
+        .context("验证 Apple Music 凭据任务异常退出")?
+    }
+
+    pub async fn user_profile(&self, credential: &CredentialSession) -> Result<UserProfile> {
+        let client = self.clone();
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || {
+            let summary = credential
+                .snapshot()
+                .context("Apple Music 未登录")?;
+            let sf_name = client
+                .catalog_get_json_blocking(&credential, "/v1/me/storefront")
+                .ok()
+                .and_then(|json| {
+                    json.get("data")?
+                        .as_array()?
+                        .first()?
+                        .get("attributes")?
+                        .get("name")?
+                        .as_str()
+                        .map(str::to_owned)
+                });
+            let nickname = match sf_name {
+                Some(region) => format!("{} · {}", summary.display_name, region),
+                None => summary.display_name.clone(),
+            };
+            Ok(UserProfile {
+                id: summary.account_id.to_string(),
+                nickname,
+                avatar_url: None,
+            })
+        })
+        .await
+        .context("读取 Apple Music 账号信息任务异常退出")?
+    }
+
+    pub async fn user_playlists(&self, credential: &CredentialSession) -> Result<Vec<UserPlaylist>> {
+        let client = self.clone();
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut playlists = vec![UserPlaylist::liked()];
+            let mut offset = 0u64;
+            let limit = 100u64;
+            for _ in 0..10 {
+                let json = match client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/me/library/playlists?limit={limit}&offset={offset}"),
+                ) {
+                    Ok(json) => json,
+                    Err(_) if offset > 0 => break,
+                    Err(error) => return Err(error),
+                };
+                let items = json
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let count = items.len() as u64;
+                for item in items {
+                    if let Some(pl) = parse_library_playlist(&item) {
+                        playlists.push(pl);
+                    }
+                }
+                if json.get("next").and_then(Value::as_str).is_none() || count == 0 {
+                    break;
+                }
+                offset += count;
+            }
+            Ok(playlists)
+        })
+        .await
+        .context("读取 Apple Music 歌单列表任务异常退出")?
+    }
+
+    pub async fn favorite_albums(&self, credential: &CredentialSession) -> Result<Vec<UserPlaylist>> {
+        let client = self.clone();
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut albums = Vec::new();
+            let mut offset = 0u64;
+            let limit = 100u64;
+            for _ in 0..5 {
+                let json = match client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/me/library/albums?limit={limit}&offset={offset}"),
+                ) {
+                    Ok(json) => json,
+                    Err(_) if offset > 0 => break,
+                    Err(error) => return Err(error),
+                };
+                let items = json
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let count = items.len() as u64;
+                for item in items {
+                    if let Some(album) = parse_library_album(&item) {
+                        albums.push(album);
+                    }
+                }
+                if json.get("next").and_then(Value::as_str).is_none() || count == 0 {
+                    break;
+                }
+                offset += count;
+            }
+            Ok(albums)
+        })
+        .await
+        .context("读取 Apple Music 资料库专辑任务异常退出")?
+    }
+
+    pub async fn followed_artists(
+        &self,
+        credential: &CredentialSession,
+    ) -> Result<Vec<SearchArtist>> {
+        let client = self.clone();
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut artists = Vec::new();
+            let mut offset = 0u64;
+            let limit = 100u64;
+            for _ in 0..5 {
+                let json = match client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/me/library/artists?limit={limit}&offset={offset}&include=catalog"),
+                ) {
+                    Ok(json) => json,
+                    Err(_) if offset > 0 => break,
+                    Err(error) => return Err(error),
+                };
+                let items = json
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let count = items.len() as u64;
+                for item in items {
+                    if let Some(artist) = parse_library_artist(&item) {
+                        artists.push(artist);
+                    }
+                }
+                if json.get("next").and_then(Value::as_str).is_none() || count == 0 {
+                    break;
+                }
+                offset += count;
+            }
+            Ok(artists)
+        })
+        .await
+        .context("读取 Apple Music 资料库艺人任务异常退出")?
+    }
+
+    pub async fn set_artist_followed(
+        &self,
+        credential: &CredentialSession,
+        artist_mid: &str,
+        followed: bool,
+    ) -> Result<()> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let artist_mid = artist_mid.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let path = format!("/v1/me/ratings/artists/{artist_mid}");
+            if followed {
+                client.catalog_put_json_blocking(
+                    &credential,
+                    &path,
+                    &json!({ "type": "ratings", "attributes": { "value": 1 } }),
+                )
+            } else {
+                client.catalog_delete_blocking(&credential, &path)
+            }
+        })
+        .await
+        .context("更新 Apple Music 艺人收藏状态任务异常退出")?
+    }
+
+    pub async fn set_album_favorite(
+        &self,
+        credential: &CredentialSession,
+        album_mid: &str,
+        favorite: bool,
+    ) -> Result<()> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let album_mid = album_mid.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if favorite {
+                let _ = client.catalog_post_blocking(
+                    &credential,
+                    &format!("/v1/me/library?ids[albums]={album_mid}"),
+                    None,
+                )?;
+                Ok(())
+            } else {
+                client.catalog_delete_blocking(
+                    &credential,
+                    &format!("/v1/me/ratings/albums/{album_mid}"),
+                )
+            }
+        })
+        .await
+        .context("更新 Apple Music 专辑收藏状态任务异常退出")?
+    }
+
+    pub async fn set_playlist_favorite(
+        &self,
+        credential: &CredentialSession,
+        playlist_id: &str,
+        favorite: bool,
+    ) -> Result<()> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let playlist_id = playlist_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if favorite {
+                let _ = client.catalog_post_blocking(
+                    &credential,
+                    &format!("/v1/me/library?ids[playlists]={playlist_id}"),
+                    None,
+                )?;
+                Ok(())
+            } else {
+                client.catalog_delete_blocking(
+                    &credential,
+                    &format!("/v1/me/ratings/playlists/{playlist_id}"),
+                )
+            }
+        })
+        .await
+        .context("更新 Apple Music 歌单收藏状态任务异常退出")?
+    }
+
+    pub async fn recommended_playlists(
+        &self,
+        credential: &CredentialSession,
+        _offset: u64,
+        limit: u64,
+    ) -> Result<SearchPage<UserPlaylist>> {
+        let client = self.clone();
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut items = Vec::new();
+            if let Ok(json) = client.catalog_get_json_blocking(
+                &credential,
+                "/v1/me/recommendations?limit=20",
+            ) && let Some(groups) = json.get("data").and_then(Value::as_array)
+            {
+                for group in groups {
+                        if let Some(contents) = group
+                            .get("relationships")
+                            .and_then(|r| r.get("contents"))
+                            .and_then(|c| c.get("data"))
+                            .and_then(Value::as_array)
+                        {
+                            for entry in contents {
+                                match entry.get("type").and_then(Value::as_str) {
+                                    Some("playlists") => {
+                                        if let Some(pl) = parse_catalog_playlist(entry, true) {
+                                            items.push(pl);
+                                        }
+                                    }
+                                    Some("albums") => {
+                                        if let Some(album) = parse_catalog_album_as_playlist(entry)
+                                        {
+                                            items.push(album);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if items.len() >= limit as usize {
+                                    break;
+                                }
+                            }
+                        }
+                    if items.len() >= limit as usize {
+                        break;
+                    }
+                }
+            }
+
+            if items.is_empty() {
+                let sf = client.storefront_blocking(&credential)?;
+                let json = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/charts?types=playlists&limit={limit}"),
+                )?;
+                if let Some(charts) = json
+                    .get("results")
+                    .and_then(|r| r.get("playlists"))
+                    .and_then(Value::as_array)
+                {
+                    for chart in charts {
+                        if let Some(data) = chart.get("data").and_then(Value::as_array) {
+                            for entry in data {
+                                if let Some(pl) = parse_catalog_playlist(entry, true) {
+                                    items.push(pl);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let count = items.len() as u64;
+            Ok(SearchPage {
+                items,
+                has_more: false,
+                next_offset: count,
+            })
+        })
+        .await
+        .context("加载 Apple Music 主页推荐任务异常退出")?
+    }
+
+    pub async fn radar_tracks(
+        &self,
+        credential: &CredentialSession,
+        page: u64,
+    ) -> Result<RadarTrackPage> {
+        let client = self.clone();
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || {
+            let offset = page.saturating_sub(1) * 20;
+            let mut tracks = Vec::new();
+            if page == 1
+                && let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    "/v1/me/recent/played/tracks?limit=30",
+                )
+                && let Some(data) = json.get("data").and_then(Value::as_array)
+            {
+                tracks.extend(data.iter().filter_map(parse_track_item));
+            }
+            if tracks.is_empty() {
+                let sf = client.storefront_blocking(&credential)?;
+                let json = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/charts?types=songs&limit=25&offset={offset}"),
+                )?;
+                if let Some(songs) = json
+                    .get("results")
+                    .and_then(|r| r.get("songs"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|chart| chart.get("data"))
+                    .and_then(Value::as_array)
+                {
+                    tracks.extend(songs.iter().filter_map(parse_track_item));
+                }
+            }
+            let has_more = !tracks.is_empty() && page < 5;
+            Ok(RadarTrackPage {
+                tracks,
+                has_more,
+                next_page: page + 1,
+            })
+        })
+        .await
+        .context("加载 Apple Music 个性推荐曲目任务异常退出")?
+    }
+
+    pub async fn guess_tracks(
+        &self,
+        credential: &CredentialSession,
+        count: u64,
+    ) -> Result<Vec<Track>> {
+        let client = self.clone();
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || {
+            let limit = count.clamp(5, 30);
+            let sf = client.storefront_blocking(&credential)?;
+            let json = client.catalog_get_json_blocking(
+                &credential,
+                &format!("/v1/catalog/{sf}/charts?types=songs&limit={limit}"),
+            )?;
+            let mut tracks = json
+                .get("results")
+                .and_then(|r| r.get("songs"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|chart| chart.get("data"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(parse_track_item).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if tracks.is_empty()
+                && let Ok(recent) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/me/recent/played/tracks?limit={limit}"),
+                )
+                && let Some(data) = recent.get("data").and_then(Value::as_array)
+            {
+                tracks.extend(data.iter().filter_map(parse_track_item));
+            }
+            Ok(tracks)
+        })
+        .await
+        .context("加载 Apple Music 猜你喜欢曲目任务异常退出")?
+    }
+
+    pub async fn playlist_page(
+        &self,
+        credential: &CredentialSession,
+        playlist: &UserPlaylist,
+        offset: u64,
+        limit: u64,
+    ) -> Result<PlaylistPage> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let playlist = playlist.clone();
+        tokio::task::spawn_blocking(move || {
+            let limit = limit.clamp(1, 100);
+            let sf = client.storefront_blocking(&credential)?;
+            let mut resolved_playlist = playlist.clone();
+
+            match &playlist.id {
+                UserPlaylistId::Liked => {
+                    let json = client.catalog_get_json_blocking(
+                        &credential,
+                        &format!("/v1/me/library/songs?limit={limit}&offset={offset}"),
+                    )?;
+                    let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
+                    if total > 0 {
+                        resolved_playlist.track_count = total;
+                    }
+                    Ok(PlaylistPage {
+                        playlist: resolved_playlist,
+                        tracks,
+                        total,
+                        has_more,
+                        next_offset,
+                    })
+                }
+                UserPlaylistId::Daily => {
+                    let json = client.catalog_get_json_blocking(
+                        &credential,
+                        &format!("/v1/me/recent/played/tracks?limit={limit}&offset={offset}"),
+                    )?;
+                    let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
+                    let resolved_total = total.max(tracks.len() as u64);
+                    resolved_playlist.track_count = resolved_total;
+                    Ok(PlaylistPage {
+                        playlist: resolved_playlist,
+                        tracks,
+                        total: resolved_total,
+                        has_more,
+                        next_offset,
+                    })
+                }
+                UserPlaylistId::Created { id } => {
+                    let json = client.catalog_get_json_blocking(
+                        &credential,
+                        &format!("/v1/me/library/playlists/{id}/tracks?limit={limit}&offset={offset}"),
+                    )?;
+                    let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
+                    if total > 0 {
+                        resolved_playlist.track_count = total;
+                    }
+                    Ok(PlaylistPage {
+                        playlist: resolved_playlist,
+                        tracks,
+                        total,
+                        has_more,
+                        next_offset,
+                    })
+                }
+                UserPlaylistId::Favorite { id } | UserPlaylistId::Recommended { id } => {
+                    let is_library = id.starts_with("p.");
+                    let path = if is_library {
+                        format!("/v1/me/library/playlists/{id}/tracks?limit={limit}&offset={offset}")
+                    } else {
+                        format!(
+                            "/v1/catalog/{sf}/playlists/{id}/tracks?limit={limit}&offset={offset}&include=artists,albums"
+                        )
+                    };
+                    let json = client.catalog_get_json_blocking(&credential, &path)?;
+                    let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
+                    if total > 0 {
+                        resolved_playlist.track_count = total;
+                    }
+                    Ok(PlaylistPage {
+                        playlist: resolved_playlist,
+                        tracks,
+                        total,
+                        has_more,
+                        next_offset,
+                    })
+                }
+                UserPlaylistId::Album { mid } => {
+                    let is_library = mid.starts_with("l.");
+                    if offset == 0 {
+                        let meta_path = if is_library {
+                            format!("/v1/me/library/albums/{mid}")
+                        } else {
+                            format!("/v1/catalog/{sf}/albums/{mid}?include=artists")
+                        };
+                        if let Ok(meta) = client.catalog_get_json_blocking(&credential, &meta_path)
+                            && let Some(entry) =
+                                meta.get("data").and_then(Value::as_array).and_then(|a| a.first())
+                            && let Some(attrs) = entry.get("attributes")
+                        {
+                            if let Some(name) = attrs.get("name").and_then(Value::as_str) {
+                                resolved_playlist.title = name.to_owned();
+                            }
+                            if let Some(artist) = attrs.get("artistName").and_then(Value::as_str) {
+                                resolved_playlist.owner = artist.to_owned();
+                            }
+                            if let Some(cover) = extract_artwork_url(attrs, 600) {
+                                resolved_playlist.cover_url = Some(cover);
+                            }
+                            if let Some(tc) = attrs.get("trackCount").and_then(Value::as_u64) {
+                                resolved_playlist.track_count = tc;
+                            }
+                        }
+                    }
+                    let path = if is_library {
+                        format!("/v1/me/library/albums/{mid}/tracks?limit={limit}&offset={offset}")
+                    } else {
+                        format!(
+                            "/v1/catalog/{sf}/albums/{mid}/tracks?limit={limit}&offset={offset}&include=artists,albums"
+                        )
+                    };
+                    let json = client.catalog_get_json_blocking(&credential, &path)?;
+                    let (mut tracks, total, has_more, next_offset) =
+                        parse_track_page(&json, offset);
+                    for track in &mut tracks {
+                        if track.album_mid.is_empty() {
+                            track.album_mid = mid.clone();
+                        }
+                        if track.cover_url.is_none() {
+                            track.cover_url = resolved_playlist.cover_url.clone();
+                        }
+                    }
+                    Ok(PlaylistPage {
+                        playlist: resolved_playlist,
+                        tracks,
+                        total,
+                        has_more,
+                        next_offset,
+                    })
+                }
+                UserPlaylistId::Artist { mid } => {
+                    let catalog_artist_id = if mid.starts_with("r.") {
+                        client
+                            .catalog_get_json_blocking(
+                                &credential,
+                                &format!("/v1/me/library/artists/{mid}/catalog"),
+                            )
+                            .ok()
+                            .and_then(|json| {
+                                json.get("data")?
+                                    .as_array()?
+                                    .first()?
+                                    .get("id")?
+                                    .as_str()
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| mid.clone())
+                    } else {
+                        mid.clone()
+                    };
+                    if offset == 0
+                        && let Ok(meta) = client.catalog_get_json_blocking(
+                            &credential,
+                            &format!("/v1/catalog/{sf}/artists/{catalog_artist_id}"),
+                        )
+                        && let Some(attrs) = meta
+                            .get("data")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(|e| e.get("attributes"))
+                    {
+                        if let Some(name) = attrs.get("name").and_then(Value::as_str) {
+                            resolved_playlist.title = name.to_owned();
+                        }
+                        if let Some(cover) = extract_artwork_url(attrs, 600) {
+                            resolved_playlist.cover_url = Some(cover);
+                        }
+                    }
+                    let json = client.catalog_get_json_blocking(
+                        &credential,
+                        &format!(
+                            "/v1/catalog/{sf}/artists/{catalog_artist_id}/view/top-songs?limit={limit}&offset={offset}&include=artists,albums"
+                        ),
+                    )?;
+                    let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
+                    Ok(PlaylistPage {
+                        playlist: resolved_playlist,
+                        tracks,
+                        total,
+                        has_more,
+                        next_offset,
+                    })
+                }
+                UserPlaylistId::Chart { id, .. } => {
+                    let json = if id.starts_with("pl.") {
+                        client.catalog_get_json_blocking(
+                            &credential,
+                            &format!(
+                                "/v1/catalog/{sf}/playlists/{id}/tracks?limit={limit}&offset={offset}&include=artists,albums"
+                            ),
+                        )?
+                    } else {
+                        let raw = client.catalog_get_json_blocking(
+                            &credential,
+                            &format!(
+                                "/v1/catalog/{sf}/charts?types=songs&chart={id}&limit={limit}&offset={offset}"
+                            ),
+                        )?;
+                        raw.get("results")
+                            .and_then(|r| r.get("songs"))
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
+                    Ok(PlaylistPage {
+                        playlist: resolved_playlist,
+                        tracks,
+                        total,
+                        has_more,
+                        next_offset,
+                    })
+                }
+                UserPlaylistId::Search { query } => {
+                    let page = client.search_songs_blocking(&credential, query, offset, limit)?;
+                    let total = offset + page.items.len() as u64;
+                    Ok(PlaylistPage {
+                        playlist: resolved_playlist,
+                        tracks: page.items,
+                        total,
+                        has_more: page.has_more,
+                        next_offset: page.next_offset,
+                    })
+                }
+                UserPlaylistId::Recommendation { .. } => Ok(PlaylistPage {
+                    playlist: resolved_playlist,
+                    tracks: Vec::new(),
+                    total: 0,
+                    has_more: false,
+                    next_offset: offset,
+                }),
+            }
+        })
+        .await
+        .context("加载 Apple Music 曲目列表任务异常退出")?
+    }
+
+    pub async fn track_liked(&self, credential: &CredentialSession, mid: &str) -> Result<bool> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let mid = mid.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let Ok(json) = client
+                .catalog_get_json_blocking(&credential, &format!("/v1/me/ratings/songs/{mid}"))
+            else {
+                return Ok(false);
+            };
+            let liked = json
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|e| e.get("attributes"))
+                .and_then(|a| a.get("value"))
+                .and_then(Value::as_i64)
+                == Some(1);
+            Ok(liked)
+        })
+        .await
+        .context("查询 Apple Music 歌曲喜欢状态任务异常退出")?
+    }
+
+    pub async fn set_track_liked(
+        &self,
+        credential: &CredentialSession,
+        track: &Track,
+        liked: bool,
+    ) -> Result<()> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let mid = track.mid.clone();
+        tokio::task::spawn_blocking(move || {
+            let path = format!("/v1/me/ratings/songs/{mid}");
+            if liked {
+                client.catalog_put_json_blocking(
+                    &credential,
+                    &path,
+                    &json!({ "type": "ratings", "attributes": { "value": 1 } }),
+                )
+            } else {
+                client.catalog_delete_blocking(&credential, &path)
+            }
+        })
+        .await
+        .context("更新 Apple Music 歌曲喜欢状态任务异常退出")?
+    }
+}
+
+fn parse_track_page(json: &Value, offset: u64) -> (Vec<Track>, u64, bool, u64) {
+    let raw_items = json
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let raw_len = raw_items.len() as u64;
+    let tracks = raw_items
+        .iter()
+        .filter_map(parse_track_item)
+        .collect::<Vec<_>>();
+    let total = json
+        .get("meta")
+        .and_then(|m| m.get("total"))
+        .and_then(Value::as_u64)
+        .unwrap_or(offset + raw_len);
+    let has_more = json.get("next").and_then(Value::as_str).is_some() && raw_len > 0;
+    let next_offset = offset + raw_len;
+    (tracks, total, has_more, next_offset)
+}
+
+fn parse_library_playlist(item: &Value) -> Option<UserPlaylist> {
+    let id = item.get("id")?.as_str()?.to_owned();
+    let attrs = item.get("attributes")?;
+    let title = attrs.get("name")?.as_str()?.trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let can_edit = attrs
+        .get("canEdit")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let description = attrs
+        .get("description")
+        .and_then(|d| d.get("standard"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let cover_url = extract_artwork_url(attrs, 400);
+    let playlist_id = if can_edit {
+        UserPlaylistId::Created { id }
+    } else {
+        UserPlaylistId::Favorite { id }
+    };
+    Some(UserPlaylist {
+        id: playlist_id,
+        title,
+        cover_url,
+        description,
+        owner: "资料库".to_owned(),
+        owner_avatar_url: None,
+        track_count: 0,
+    })
+}
+
+pub(crate) fn parse_catalog_playlist(item: &Value, recommended: bool) -> Option<UserPlaylist> {
+    let id = item.get("id")?.as_str()?.to_owned();
+    let attrs = item.get("attributes")?;
+    let title = attrs.get("name")?.as_str()?.trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let owner = attrs
+        .get("curatorName")
+        .and_then(Value::as_str)
+        .unwrap_or("Apple Music")
+        .to_owned();
+    let description = attrs
+        .get("description")
+        .and_then(|d| d.get("short").or_else(|| d.get("standard")))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let cover_url = extract_artwork_url(attrs, 400);
+    let playlist_id = if recommended {
+        UserPlaylistId::Recommended { id }
+    } else {
+        UserPlaylistId::Favorite { id }
+    };
+    Some(UserPlaylist {
+        id: playlist_id,
+        title,
+        cover_url,
+        description,
+        owner,
+        owner_avatar_url: None,
+        track_count: 0,
+    })
+}
+
+fn parse_library_album(item: &Value) -> Option<UserPlaylist> {
+    let id = item.get("id")?.as_str()?.to_owned();
+    let attrs = item.get("attributes")?;
+    let title = attrs.get("name")?.as_str()?.trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let artist = attrs
+        .get("artistName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let track_count = attrs.get("trackCount").and_then(Value::as_u64).unwrap_or(0);
+    let cover_url = extract_artwork_url(attrs, 400);
+    Some(UserPlaylist {
+        id: UserPlaylistId::Album { mid: id },
+        title,
+        cover_url,
+        description: String::new(),
+        owner: artist,
+        owner_avatar_url: None,
+        track_count,
+    })
+}
+
+fn parse_catalog_album_as_playlist(item: &Value) -> Option<UserPlaylist> {
+    parse_library_album(item)
+}
+
+fn parse_library_artist(item: &Value) -> Option<SearchArtist> {
+    let raw_id = item.get("id")?.as_str()?.to_owned();
+    let attrs = item.get("attributes")?;
+    let name = attrs.get("name")?.as_str()?.trim().to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    let catalog_entry = item
+        .get("relationships")
+        .and_then(|r| r.get("catalog"))
+        .and_then(|c| c.get("data"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first());
+    let mid = catalog_entry
+        .and_then(|e| e.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or(raw_id);
+    let cover_url = catalog_entry
+        .and_then(|e| e.get("attributes"))
+        .and_then(|a| extract_artwork_url(a, 400))
+        .or_else(|| extract_artwork_url(attrs, 400));
+    Some(SearchArtist {
+        mid,
+        name,
+        cover_url,
+    })
+}
