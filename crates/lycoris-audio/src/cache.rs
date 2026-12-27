@@ -1,0 +1,800 @@
+//! Apple Music 纯 Rust HLS + FairPlay/Widevine 边下边解音频缓存。
+//!
+//! - 缓存命中：直接打开已解密的 `.m4a` 文件，零网络延迟、即时 seek；
+//! - 缓存未命中：获取 FairPlay `/music/fps` 或 Widevine L3 密钥，将 init 与各 HLS 分片
+//!   按序解密为标准 clear fMP4，通过 `StreamDownload` 边流式供 `rodio`/`symphonia` 解码
+//!   边落盘缓存，播放完毕或全部拉取完成后原子晋升为持久缓存。
+
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use am_media::hls;
+use anyhow::{Context as _, Result, anyhow, bail};
+use bytes::Bytes;
+use directories::ProjectDirs;
+use futures_util::Stream;
+use hashbrown::HashMap;
+use lycoris_api::{
+    CredentialSession, DecryptKind, PlaybackOption, Quality, Track, TrackKeys, fetch_track_keys,
+};
+use serde::{Deserialize, Serialize};
+use stream_download::source::{SourceStream, StreamOutcome};
+use stream_download::storage::StorageProvider;
+use stream_download::{Settings, StreamDownload};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio_util::sync::CancellationToken;
+use xxhash_rust::xxh3::xxh3_128;
+
+const BYTES_PER_GB: u64 = 1_000_000_000;
+const PREFETCH_BYTES: u64 = 256 * 1024;
+const CACHE_INDEX_FILE: &str = "index.json";
+
+type CacheKeyLock = Arc<AsyncMutex<()>>;
+type StreamingSource = StreamDownload<FileCacheStorage>;
+
+pub fn cache_key(bytes: &[u8]) -> String {
+    format!("{:032x}", xxh3_128(bytes))
+}
+
+pub const fn audio_cache_limit_bytes(limit_gb: u64) -> u64 {
+    limit_gb.saturating_mul(BYTES_PER_GB)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct CacheIndexEntry {
+    size_bytes: u64,
+    last_accessed_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct PersistedIndex {
+    entries: HashMap<String, CacheIndexEntry>,
+}
+
+pub(crate) struct CacheLease {
+    key: String,
+    active_entries: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl CacheLease {
+    fn new(key: String, active_entries: Arc<Mutex<HashMap<String, usize>>>) -> Self {
+        {
+            let mut guard = active_entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard.entry(key.clone()).or_default() += 1;
+        }
+        Self {
+            key,
+            active_entries,
+        }
+    }
+}
+
+impl Drop for CacheLease {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = guard.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+pub(crate) struct PreparedStream {
+    pub(crate) source: CachedAudioSource,
+    pub(crate) format_hint: &'static str,
+    pub(crate) content_length: Option<u64>,
+    pub(crate) cancellation: Option<CancellationToken>,
+}
+
+pub(crate) struct CachedAudioSource {
+    inner: AudioSourceKind,
+    complete_key: Option<String>,
+    _lease: CacheLease,
+}
+
+enum AudioSourceKind {
+    File(BufReader<File>),
+    Streaming(StreamingSource),
+}
+
+impl CachedAudioSource {
+    pub(crate) fn complete_key(&self) -> Option<&str> {
+        self.complete_key.as_deref()
+    }
+}
+
+impl Read for CachedAudioSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut self.inner {
+            AudioSourceKind::File(file) => file.read(buf),
+            AudioSourceKind::Streaming(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Seek for CachedAudioSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match &mut self.inner {
+            AudioSourceKind::File(file) => file.seek(pos),
+            AudioSourceKind::Streaming(stream) => stream.seek(pos),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AudioCache {
+    root: Arc<PathBuf>,
+    key_locks: Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
+    active_entries: Arc<Mutex<HashMap<String, usize>>>,
+    index: Arc<AsyncMutex<PersistedIndex>>,
+    max_size_bytes: Arc<AtomicU64>,
+    maintenance_lock: Arc<AsyncMutex<()>>,
+}
+
+impl AudioCache {
+    pub fn new(max_size_bytes: u64) -> Result<Self> {
+        let project_dirs =
+            ProjectDirs::from("dev", "lycoris", "Lycoris").context("无法确定 Lycoris 音频缓存目录")?;
+        Self::with_root_and_limit(project_dirs.cache_dir().join("audio-v1"), max_size_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_root(root: PathBuf) -> Result<Self> {
+        Self::with_root_and_limit(root, u64::MAX)
+    }
+
+    fn with_root_and_limit(root: PathBuf, max_size_bytes: u64) -> Result<Self> {
+        fs::create_dir_all(&root).with_context(|| format!("无法创建音频缓存目录 {}", root.display()))?;
+        let index = load_index(&root);
+        Ok(Self {
+            root: Arc::new(root),
+            key_locks: Arc::default(),
+            active_entries: Arc::default(),
+            index: Arc::new(AsyncMutex::new(index)),
+            max_size_bytes: Arc::new(AtomicU64::new(max_size_bytes)),
+            maintenance_lock: Arc::default(),
+        })
+    }
+
+    pub fn set_max_size_bytes(&self, limit: u64) {
+        self.max_size_bytes.store(limit, Ordering::Relaxed);
+    }
+
+    pub async fn maintain(&self) -> Result<()> {
+        let _guard = self.maintenance_lock.lock().await;
+        let root = self.root.clone();
+        let entries = tokio::task::spawn_blocking(move || scan_disk_entries(&root)).await??;
+        let mut index = self.index.lock().await;
+        index.entries = entries;
+        self.evict_locked(&mut index);
+        let snapshot = index.clone();
+        drop(index);
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || save_index(&root, &snapshot)).await??;
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_cached(
+        &self,
+        track: &Track,
+        quality: Quality,
+        cancel: &CancellationToken,
+    ) -> Result<Option<PreparedStream>> {
+        let key = track_cache_key(track, quality);
+        let lock = self.key_lock(&key);
+        let _guard = cancel
+            .run_until_cancelled(lock.lock())
+            .await
+            .ok_or_else(|| anyhow!("音源准备已取消"))?;
+        let path = self.entry_path(&key);
+        let Ok(meta) = fs::metadata(&path) else {
+            return Ok(None);
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return Ok(None);
+        }
+        let file = File::open(&path).with_context(|| format!("无法打开缓存音频 {}", path.display()))?;
+        let size = meta.len();
+        self.touch_entry(&key, size).await;
+        let lease = CacheLease::new(key.clone(), self.active_entries.clone());
+        Ok(Some(PreparedStream {
+            source: CachedAudioSource {
+                inner: AudioSourceKind::File(BufReader::new(file)),
+                complete_key: Some(key),
+                _lease: lease,
+            },
+            format_hint: "m4a",
+            content_length: Some(size),
+            cancellation: None,
+        }))
+    }
+
+    pub(crate) async fn invalidate(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
+        let lock = self.key_lock(key);
+        let _guard = cancel
+            .run_until_cancelled(lock.lock())
+            .await
+            .ok_or_else(|| anyhow!("缓存失效操作已取消"))?;
+        let path = self.entry_path(key);
+        let _ = fs::remove_file(&path);
+        let mut index = self.index.lock().await;
+        index.entries.remove(key);
+        Ok(())
+    }
+
+    /// 流式拉取并纯 Rust 解密 Apple Music HLS（FairPlay `cbcs` 或 Widevine `cenc`），
+    /// 解密后的标准 clear fMP4（`.m4a`）边播放边落盘缓存。
+    pub(crate) async fn prepare_hls_decrypted(
+        &self,
+        credential: &CredentialSession,
+        track: &Track,
+        option: &PlaybackOption,
+        cancel: &CancellationToken,
+    ) -> Result<PreparedStream> {
+        // 先检查该实际音质档是否已存在完整缓存。
+        if let Some(hit) = self.prepare_cached(track, option.quality, cancel).await? {
+            return Ok(hit);
+        }
+
+        let key = track_cache_key(track, option.quality);
+        let credential = credential.clone();
+        let option = option.clone();
+
+        // 获取 DRM 内容密钥（阻塞网络 + 密码学运算放至 blocking 线程）。
+        let key_opt = option.clone();
+        let key_cred = credential.clone();
+        let keys = cancel
+            .run_until_cancelled(tokio::task::spawn_blocking(move || {
+                fetch_track_keys(&key_cred, &key_opt)
+            }))
+            .await
+            .ok_or_else(|| anyhow!("音源准备已取消"))?
+            .context("DRM 密钥获取任务异常退出")??;
+
+        let stream_cancel = cancel.child_token();
+        let (chunk_tx, chunk_rx) = mpsc::channel::<io::Result<Bytes>>(8);
+        let pump_cancel = stream_cancel.clone();
+        let pump_option = option.clone();
+        let pump_finished = Arc::new(AtomicBool::new(false));
+        let pump_finished_flag = pump_finished.clone();
+
+        // 在阻塞线程按序拉取并解密 init + 各 HLS 分片，实时推送至 StreamDownload。
+        tokio::task::spawn_blocking(move || {
+            let result = pump_hls_segments(&pump_option, &keys, &chunk_tx, &pump_cancel);
+            match result {
+                Ok(()) => {
+                    pump_finished_flag.store(true, Ordering::Release);
+                }
+                Err(error) => {
+                    if !pump_cancel.is_cancelled() {
+                        let _ = chunk_tx.blocking_send(Err(io::Error::other(error.to_string())));
+                    }
+                }
+            }
+        });
+
+        let final_path = self.entry_path(&key);
+        let temp_path = self.temp_path(&key);
+        let cache_clone = self.clone();
+        let key_clone = key.clone();
+
+        let storage = FileCacheStorage {
+            temp_path,
+            final_path,
+            key: key_clone,
+            cache: cache_clone,
+            pump_finished,
+        };
+        let source = ChannelByteSource {
+            rx: chunk_rx,
+            cancel: stream_cancel.clone(),
+        };
+
+        let settings = Settings::default().prefetch_bytes(PREFETCH_BYTES);
+        let stream_download = StreamDownload::from_stream(source, storage, settings)
+            .await
+            .map_err(|e| anyhow!("无法启动 Apple Music 流式解码管道：{e}"))?;
+
+        let lease = CacheLease::new(key, self.active_entries.clone());
+        Ok(PreparedStream {
+            source: CachedAudioSource {
+                inner: AudioSourceKind::Streaming(stream_download),
+                complete_key: None,
+                _lease: lease,
+            },
+            format_hint: "m4a",
+            content_length: None,
+            cancellation: Some(stream_cancel),
+        })
+    }
+
+    fn entry_path(&self, key: &str) -> PathBuf {
+        self.root.join(format!("{key}.m4a"))
+    }
+
+    fn temp_path(&self, key: &str) -> PathBuf {
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        self.root
+            .join(format!("{key}.{}.{seq}.part", std::process::id()))
+    }
+
+    fn key_lock(&self, key: &str) -> CacheKeyLock {
+        let mut locks = self
+            .key_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(AsyncMutex::new(()));
+        locks.insert(key.to_owned(), Arc::downgrade(&created));
+        created
+    }
+
+    async fn touch_entry(&self, key: &str, size_bytes: u64) {
+        let mut index = self.index.lock().await;
+        index.entries.insert(
+            key.to_owned(),
+            CacheIndexEntry {
+                size_bytes,
+                last_accessed_secs: now_secs(),
+            },
+        );
+    }
+
+    fn record_completed_sync(&self, key: String, size_bytes: u64) {
+        if let Ok(mut index) = self.index.try_lock() {
+            index.entries.insert(
+                key,
+                CacheIndexEntry {
+                    size_bytes,
+                    last_accessed_secs: now_secs(),
+                },
+            );
+            self.evict_locked(&mut index);
+            let _ = save_index(&self.root, &index);
+        }
+    }
+
+    fn evict_locked(&self, index: &mut PersistedIndex) {
+        let limit = self.max_size_bytes.load(Ordering::Relaxed);
+        let mut total: u64 = index.entries.values().map(|e| e.size_bytes).sum();
+        if total <= limit {
+            return;
+        }
+        let active: HashSet<String> = self
+            .active_entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let mut candidates: Vec<(String, u64, u64)> = index
+            .entries
+            .iter()
+            .filter(|(k, _)| !active.contains(*k))
+            .map(|(k, v)| (k.clone(), v.last_accessed_secs, v.size_bytes))
+            .collect();
+        candidates.sort_by_key(|(_, ts, _)| *ts);
+        for (key, _, size) in candidates {
+            if total <= limit {
+                break;
+            }
+            let _ = fs::remove_file(self.entry_path(&key));
+            index.entries.remove(&key);
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+fn track_cache_key(track: &Track, quality: Quality) -> String {
+    cache_key(format!("{}:{}:m4a", track.mid, quality.cache_id()).as_bytes())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// MP4 盒子边界修剪（与 `amdc` 保持一致，避免分片末尾半截盒子干扰解码器）。
+fn trimmed_mp4_len(buf: &[u8]) -> usize {
+    let mut off = 0usize;
+    while off + 8 <= buf.len() {
+        let size =
+            u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        if size < 8 || off + size > buf.len() {
+            break;
+        }
+        off += size;
+    }
+    off
+}
+
+/// 顺序拉取 init 段与全部 HLS 字节范围分片，解密并推送至流通道。
+fn pump_hls_segments(
+    option: &PlaybackOption,
+    keys: &TrackKeys,
+    tx: &mpsc::Sender<io::Result<Bytes>>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let media = &option.media;
+    let init_br = media
+        .init_byterange
+        .ok_or_else(|| anyhow!("HLS 媒体清单缺少 init 字节范围"))?;
+    let init_start = init_br.start.unwrap_or(0);
+    let init_end = init_start + init_br.len.saturating_sub(1);
+
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+
+    let init_raw = am_media::http_get_range(&option.file_url, init_start, init_end)
+        .map_err(|e| anyhow!("下载 init 段失败：{e}"))?;
+    let init_clear = am_media::rewrite_init_segment(&init_raw)
+        .map_err(|e| anyhow!("重写 init 段失败：{e}"))?;
+
+    match (option.decrypt, keys) {
+        (
+            DecryptKind::FairPlay,
+            TrackKeys::FairPlay {
+                per_track,
+                prefetch,
+            },
+        ) => {
+            let (trex, track_id, _) = am_media::init_stream_context(&init_raw)
+                .map_err(|e| anyhow!("解析 FairPlay init 上下文失败：{e}"))?;
+            if tx.blocking_send(Ok(Bytes::from(init_clear))).is_err() {
+                return Ok(());
+            }
+            for (idx, seg) in media.segments.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let start = seg.byterange.start.unwrap_or(0);
+                let end = start + seg.byterange.len.saturating_sub(1);
+                let mut raw = am_media::http_get_range(&option.file_url, start, end)
+                    .map_err(|e| anyhow!("下载第 {idx} 个分片失败：{e}"))?;
+                let source = hls::fairplay_key_source(seg);
+                if source != hls::FairPlayKeySource::Clear {
+                    let key = match source {
+                        hls::FairPlayKeySource::Prefetch => prefetch.as_ref().unwrap_or(per_track),
+                        hls::FairPlayKeySource::PerTrack => per_track,
+                        hls::FairPlayKeySource::Clear => unreachable!(),
+                    };
+                    am_media::decrypt_fragment_fairplay(
+                        &mut raw,
+                        &key.bytes,
+                        &key.iv,
+                        &trex,
+                        track_id,
+                    )
+                    .map_err(|e| anyhow!("FairPlay 解密第 {idx} 个分片失败：{e}"))?;
+                }
+                let valid = trimmed_mp4_len(&raw);
+                raw.truncate(valid);
+                if !raw.is_empty() && tx.blocking_send(Ok(Bytes::from(raw))).is_err() {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+        (DecryptKind::Cenc, TrackKeys::Cenc { key }) => {
+            let (trex, track_id) = am_media::init_stream_context_cenc(&init_raw)
+                .map_err(|e| anyhow!("解析 CENC init 上下文失败：{e}"))?;
+            if tx.blocking_send(Ok(Bytes::from(init_clear))).is_err() {
+                return Ok(());
+            }
+            for (idx, seg) in media.segments.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let start = seg.byterange.start.unwrap_or(0);
+                let end = start + seg.byterange.len.saturating_sub(1);
+                let mut raw = am_media::http_get_range(&option.file_url, start, end)
+                    .map_err(|e| anyhow!("下载第 {idx} 个 CENC 分片失败：{e}"))?;
+                if seg.encryption == hls::SegmentEncryption::Clear {
+                    if !raw.is_empty() && tx.blocking_send(Ok(Bytes::from(raw))).is_err() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                let aligned = am_media::aligned_fragment_run(&raw)
+                    .ok_or_else(|| anyhow!("第 {idx} 个 CENC 分片不含完整 moof 盒子"))?;
+                let offset = aligned.as_ptr() as usize - raw.as_ptr() as usize;
+                let aligned_len = aligned.len();
+                let fragment = &mut raw[offset..offset + aligned_len];
+                am_media::decrypt_fragment_cenc(fragment, key, &trex, track_id)
+                    .map_err(|e| anyhow!("CENC 解密第 {idx} 个分片失败：{e}"))?;
+                let valid = trimmed_mp4_len(fragment);
+                let out = fragment[..valid].to_vec();
+                if !out.is_empty() && tx.blocking_send(Ok(Bytes::from(out))).is_err() {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+        _ => bail!("解密方案与密钥类型不匹配"),
+    }
+}
+
+struct ChannelByteSource {
+    rx: mpsc::Receiver<io::Result<Bytes>>,
+    cancel: CancellationToken,
+}
+
+impl Stream for ChannelByteSource {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.cancel.is_cancelled() {
+            return Poll::Ready(None);
+        }
+        self.rx.poll_recv(cx)
+    }
+}
+
+impl SourceStream for ChannelByteSource {
+    type Params = ();
+    type StreamCreationError = Infallible;
+
+    async fn create(_params: Self::Params) -> std::result::Result<Self, Self::StreamCreationError> {
+        unreachable!("ChannelByteSource is passed via StreamDownload::from_stream")
+    }
+
+    fn content_length(&self) -> Option<u64> {
+        None
+    }
+
+    async fn seek_range(
+        &mut self,
+        _start: u64,
+        _end: Option<u64>,
+    ) -> std::result::Result<(), io::Error> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "HLS 解密流按顺序写入缓存，seek 由本地缓存文件承载",
+        ))
+    }
+
+    async fn reconnect(&mut self, _current_position: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "HLS 解密流不支持断开重连",
+        ))
+    }
+
+    fn supports_seek(&self) -> bool {
+        false
+    }
+
+    async fn on_finish(&mut self, result: io::Result<()>, _outcome: StreamOutcome) -> io::Result<()> {
+        result
+    }
+}
+
+struct FileCacheStorage {
+    temp_path: PathBuf,
+    final_path: PathBuf,
+    key: String,
+    cache: AudioCache,
+    pump_finished: Arc<AtomicBool>,
+}
+
+struct FileCacheReader {
+    file: File,
+}
+
+impl Read for FileCacheReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Seek for FileCacheReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+struct FileCacheWriter {
+    file: File,
+    temp_path: PathBuf,
+    final_path: PathBuf,
+    key: String,
+    cache: AudioCache,
+    pump_finished: Arc<AtomicBool>,
+    written_bytes: u64,
+}
+
+impl Write for FileCacheWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.written_bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for FileCacheWriter {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+impl Drop for FileCacheWriter {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+        if self.pump_finished.load(Ordering::Acquire)
+            && self.written_bytes > 0
+            && fs::rename(&self.temp_path, &self.final_path).is_ok()
+        {
+            self.cache
+                .record_completed_sync(self.key.clone(), self.written_bytes);
+            return;
+        }
+        let _ = fs::remove_file(&self.temp_path);
+    }
+}
+
+impl StorageProvider for FileCacheStorage {
+    type Reader = FileCacheReader;
+    type Writer = FileCacheWriter;
+
+    fn into_reader_writer(
+        self,
+        _content_length: Option<u64>,
+    ) -> io::Result<(Self::Reader, Self::Writer)> {
+        let writer_file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&self.temp_path)?;
+        let reader_file = File::open(&self.temp_path)?;
+        Ok((
+            FileCacheReader { file: reader_file },
+            FileCacheWriter {
+                file: writer_file,
+                temp_path: self.temp_path,
+                final_path: self.final_path,
+                key: self.key,
+                cache: self.cache,
+                pump_finished: self.pump_finished,
+                written_bytes: 0,
+            },
+        ))
+    }
+}
+
+fn load_index(root: &Path) -> PersistedIndex {
+    let path = root.join(CACHE_INDEX_FILE);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_index(root: &Path, index: &PersistedIndex) -> Result<()> {
+    let tmp = root.join("index.json.tmp");
+    let final_path = root.join(CACHE_INDEX_FILE);
+    let data = serde_json::to_vec(index)?;
+    fs::write(&tmp, data)?;
+    fs::rename(tmp, final_path)?;
+    Ok(())
+}
+
+fn scan_disk_entries(root: &Path) -> Result<HashMap<String, CacheIndexEntry>> {
+    let mut entries = HashMap::new();
+    for entry in fs::read_dir(root)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".part") {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let Some(key) = name.strip_suffix(".m4a") else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() || meta.len() == 0 {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let accessed = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or_else(now_secs);
+        entries.insert(
+            key.to_owned(),
+            CacheIndexEntry {
+                size_bytes: meta.len(),
+                last_accessed_secs: accessed,
+            },
+        );
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trimmed_mp4_len_drops_partial_trailing_box() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&12u32.to_be_bytes());
+        buf.extend_from_slice(b"ftyp1234");
+        buf.extend_from_slice(&20u32.to_be_bytes());
+        buf.extend_from_slice(b"moof"); // truncated box (claims 20 bytes, only 8 present)
+        assert_eq!(trimmed_mp4_len(&buf), 12);
+    }
+
+    #[tokio::test]
+    async fn cache_hit_and_invalidate_round_trip() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lycoris-cache-{}", rand::random::<u64>()));
+        let cache = AudioCache::with_root(root.clone())?;
+        let track = Track {
+            song_id: Some(123),
+            singer_id: None,
+            song_type: 0,
+            mid: "123".into(),
+            media_mid: None,
+            audio_traits: vec!["lossless".into()],
+            title: "Test".into(),
+            artists: "Artist".into(),
+            artist_details: vec![],
+            album: "Album".into(),
+            album_mid: String::new(),
+            cover_url: None,
+            duration_seconds: 10,
+        };
+        let cancel = CancellationToken::new();
+        assert!(
+            cache
+                .prepare_cached(&track, Quality::Lossless, &cancel)
+                .await?
+                .is_none()
+        );
+        let key = track_cache_key(&track, Quality::Lossless);
+        fs::write(cache.entry_path(&key), b"fake-m4a-data")?;
+        let hit = cache
+            .prepare_cached(&track, Quality::Lossless, &cancel)
+            .await?;
+        assert!(hit.is_some());
+        cache.invalidate(&key, &cancel).await?;
+        assert!(
+            cache
+                .prepare_cached(&track, Quality::Lossless, &cancel)
+                .await?
+                .is_none()
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}
