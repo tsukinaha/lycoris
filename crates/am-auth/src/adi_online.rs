@@ -724,7 +724,7 @@ fn http_plist(
         let response = match response {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) => {
-                if matches!(code, 502 | 503 | 504) && attempt < RETRY_DELAYS_MS.len() {
+                if matches!(code, 502..=504) && attempt < RETRY_DELAYS_MS.len() {
                     std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]));
                     attempt += 1;
                     continue;

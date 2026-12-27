@@ -204,6 +204,20 @@ impl Session {
         &mut self,
         user: &str,
         pass: &str,
+        two_fa: impl FnMut(u16) -> Result<String, AuthError>,
+        store_password: impl FnMut() -> Result<Option<(String, String)>, AuthError>,
+    ) -> Result<(), AuthError> {
+        let anisette = gsa::AnisetteSource::from_env();
+        self.login_with_store_password_and_anisette(user, pass, &anisette, two_fa, store_password)
+    }
+
+    /// Same as [`Self::login_with_store_password`], using an explicitly chosen
+    /// [`gsa::AnisetteSource`] instead of reading environment variables.
+    pub fn login_with_store_password_and_anisette(
+        &mut self,
+        user: &str,
+        pass: &str,
+        anisette: &gsa::AnisetteSource,
         mut two_fa: impl FnMut(u16) -> Result<String, AuthError>,
         store_password: impl FnMut() -> Result<Option<(String, String)>, AuthError>,
     ) -> Result<(), AuthError> {
@@ -211,8 +225,7 @@ impl Session {
             return Err(AuthError::NotLoggedIn);
         }
         let device = gsa::DeviceIdentity::from_guid(&self.state.guid);
-        let anisette = gsa::AnisetteSource::from_env();
-        let login = gsa::login(user, pass, &device, &anisette, &mut two_fa)?;
+        let login = gsa::login(user, pass, &device, anisette, &mut two_fa)?;
         let spd = login.spd;
         // The machine this session was authenticated as. GrandSlam binds
         // the session to it, so a later exchange on the same session must

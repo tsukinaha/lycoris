@@ -7,10 +7,12 @@ use anyhow::Context as _;
 use gpui::{prelude::*, *};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use lycoris_api::{
-    AppleAccountSummary, CredentialSession, LoginEvent, LoginPromptChannel, ProtocolClient,
-    UserProfile, run_apple_id_login, run_token_login,
+    AnisetteServer, AppleAccountSummary, CredentialSession, DEFAULT_ANISETTE_SERVER_URL,
+    LoginEvent, LoginPromptChannel, ProtocolClient, UserProfile, default_anisette_servers,
+    fetch_anisette_servers, run_apple_id_login, run_token_login,
 };
 use tokio::sync::mpsc;
 
@@ -119,6 +121,9 @@ pub(super) struct Account {
     client: Option<ProtocolClient>,
     login_method: LoginMethod,
     login_step: LoginStep,
+    anisette_servers: Vec<AnisetteServer>,
+    selected_anisette_url: String,
+    anisette_loading: bool,
     prompt_channel: Option<LoginPromptChannel>,
     inputs: Option<LoginInputs>,
     _window_subscriptions: Vec<Subscription>,
@@ -127,6 +132,11 @@ pub(super) struct Account {
 
 impl Default for Account {
     fn default() -> Self {
+        let anisette_servers = default_anisette_servers();
+        let selected_anisette_url = anisette_servers
+            .first()
+            .map(|server| server.address.clone())
+            .unwrap_or_else(|| DEFAULT_ANISETTE_SERVER_URL.to_owned());
         Self {
             state: AccountState::Restoring,
             credential: None,
@@ -136,6 +146,9 @@ impl Default for Account {
             client: None,
             login_method: LoginMethod::AppleId,
             login_step: LoginStep::Credentials,
+            anisette_servers,
+            selected_anisette_url,
+            anisette_loading: false,
             prompt_channel: None,
             inputs: None,
             _window_subscriptions: Vec::new(),
@@ -252,6 +265,16 @@ impl Account {
     pub(super) fn message(&self) -> &str {
         &self.message
     }
+
+    #[cfg(test)]
+    pub(super) fn selected_anisette_url(&self) -> &str {
+        &self.selected_anisette_url
+    }
+
+    #[cfg(test)]
+    pub(super) fn anisette_servers(&self) -> &[AnisetteServer] {
+        &self.anisette_servers
+    }
 }
 
 pub(super) enum AccountEvent {
@@ -295,14 +318,67 @@ impl Account {
                 Ok(None) => {
                     this.state = AccountState::SignedOut;
                     this.message.clear();
+                    #[cfg(not(test))]
+                    this.refresh_anisette_servers(false, cx);
                     cx.notify();
                 }
                 Err(error) => {
                     this.state = AccountState::SignedOut;
                     this.message = format!("无法恢复登录：{error:#}");
+                    #[cfg(not(test))]
+                    this.refresh_anisette_servers(false, cx);
                     cx.emit(AccountEvent::Error(this.message.clone()));
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn select_anisette_server(&mut self, address: String, cx: &mut Context<Self>) {
+        let normalized = address.trim().trim_end_matches('/').to_owned();
+        if normalized.is_empty() || self.selected_anisette_url == normalized {
+            return;
+        }
+        self.selected_anisette_url = normalized;
+        cx.notify();
+    }
+
+    fn refresh_anisette_servers(&mut self, report_error: bool, cx: &mut Context<Self>) {
+        if self.anisette_loading {
+            return;
+        }
+        self.anisette_loading = true;
+        cx.notify();
+
+        let task = RUNTIME.spawn(fetch_anisette_servers());
+        cx.spawn(async move |this, cx| {
+            let result = task
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let _ = this.update(cx, |this, cx| {
+                this.anisette_loading = false;
+                match result {
+                    Ok(servers) if !servers.is_empty() => {
+                        let still_exists = servers.iter().any(|server| {
+                            server
+                                .normalized_address()
+                                .eq_ignore_ascii_case(this.selected_anisette_url.trim_end_matches('/'))
+                        });
+                        if !still_exists {
+                            this.selected_anisette_url = servers[0].address.clone();
+                        }
+                        this.anisette_servers = servers;
+                    }
+                    Err(error) if report_error => {
+                        cx.emit(AccountEvent::Error(format!(
+                            "刷新 Anisette 服务器列表失败：{error:#}"
+                        )));
+                    }
+                    _ => {}
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -337,11 +413,14 @@ impl Account {
         let generation = self.invalidate_login();
         self.state = AccountState::SigningIn;
         self.login_step = LoginStep::Credentials;
-        self.message = "正在连接 Apple GrandSlam（纯 Rust SRP-6a）…".to_owned();
+        let anisette_url = self.selected_anisette_url.clone();
+        self.message = format!("正在连接 Anisette（{anisette_url}）与 Apple GrandSlam…");
         cx.notify();
 
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let task = RUNTIME.spawn(async move { run_apple_id_login(apple_id, password, sender).await });
+        let task = RUNTIME.spawn(async move {
+            run_apple_id_login(apple_id, password, Some(anisette_url), sender).await
+        });
         self.login_task = Some(task.abort_handle());
 
         cx.spawn(async move |this, cx| {
@@ -692,6 +771,25 @@ impl LyruneView {
         let method = account.login_method;
         let step = account.login_step;
         let message = account.message.clone();
+        let anisette_servers = account.anisette_servers.clone();
+        let selected_anisette_url = account.selected_anisette_url.clone();
+        let anisette_loading = account.anisette_loading;
+        let account_entity = self.account.clone();
+        let selected_server = anisette_servers
+            .iter()
+            .find(|server| {
+                server
+                    .normalized_address()
+                    .eq_ignore_ascii_case(selected_anisette_url.trim_end_matches('/'))
+            })
+            .cloned()
+            .unwrap_or_else(|| AnisetteServer {
+                name: selected_anisette_url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .to_owned(),
+                address: selected_anisette_url.clone(),
+            });
 
         let Some(inputs) = account.inputs.as_ref() else {
             return div().size_full().bg(theme.background).into_any_element();
@@ -734,6 +832,103 @@ impl LyruneView {
                             .child(Input::new(&password_input).disabled(busy)),
                     )
                     .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(TEXT_XS * scale.small)
+                                            .text_color(theme.muted_foreground)
+                                            .child("Anisette 服务器"),
+                                    )
+                                    .child(
+                                        Button::new("refresh-anisette-servers")
+                                            .debug_selector(|| "login-refresh-anisette".into())
+                                            .sized_label(
+                                                if anisette_loading {
+                                                    "刷新中…"
+                                                } else {
+                                                    "刷新列表"
+                                                },
+                                                TEXT_XS * scale.small,
+                                            )
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(busy || anisette_loading)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.account.update(cx, |account, cx| {
+                                                    account.refresh_anisette_servers(true, cx)
+                                                });
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                Button::new("anisette-server-picker")
+                                    .debug_selector(|| "login-anisette-picker".into())
+                                    .outline()
+                                    .w_full()
+                                    .h(px(36.))
+                                    .dropdown_caret(true)
+                                    .disabled(busy)
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_size(TEXT_SM * scale.body)
+                                                    .text_ellipsis()
+                                                    .child(selected_server.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_size(TEXT_XS * scale.small)
+                                                    .text_color(theme.muted_foreground)
+                                                    .text_ellipsis()
+                                                    .child(selected_server.host_label().to_owned()),
+                                            ),
+                                    )
+                                    .dropdown_menu(move |menu, window, _| {
+                                        anisette_servers.iter().fold(menu, |menu, server| {
+                                            let addr = server.address.clone();
+                                            let is_selected = server
+                                                .normalized_address()
+                                                .eq_ignore_ascii_case(
+                                                    selected_anisette_url.trim_end_matches('/'),
+                                                );
+                                            let label = format!(
+                                                "{}  ({})",
+                                                server.name,
+                                                server.host_label()
+                                            );
+                                            menu.item(
+                                                PopupMenuItem::new(label)
+                                                    .checked(is_selected)
+                                                    .on_click(window.listener_for(
+                                                        &account_entity,
+                                                        move |account, _, _, cx| {
+                                                            account.select_anisette_server(
+                                                                addr.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                    }),
+                            ),
+                    )
+                    .child(
                         h_flex()
                             .w_full()
                             .gap_2()
@@ -772,7 +967,7 @@ impl LyruneView {
                             .text_size(TEXT_XS * scale.small)
                             .text_color(theme.muted_foreground)
                             .child(
-                                "纯 Rust GrandSlam SRP-6a + 原生 ADI 登录，支持 FairPlay 无损 / Hi-Res 与逐字歌词。",
+                                "纯 Rust GrandSlam SRP-6a 登录（支持 SideStore 最新 Anisette 服务器），支持 FairPlay 无损 / Hi-Res 与逐字歌词。",
                             ),
                     )
                     .into_any_element(),

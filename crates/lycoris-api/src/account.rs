@@ -1,6 +1,8 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, mpsc as std_mpsc};
+use std::time::Duration;
 
 use am_auth::{AuthError, Session as AuthSession};
 use anyhow::{Context as _, Result, ensure};
@@ -9,6 +11,190 @@ use parking_lot::Mutex as PlMutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
+
+pub const SIDESTORE_SERVERS_URL: &str = "https://servers.sidestore.io/servers.json";
+pub const DEFAULT_ANISETTE_SERVER_URL: &str = "https://new.ani.sidestore.io";
+
+/// SideStore 清单中的最新可用 Anisette 服务器条目（仅保留最新 `kind >= 2` 协议节点）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnisetteServer {
+    pub name: String,
+    pub address: String,
+}
+
+impl AnisetteServer {
+    pub fn normalized_address(&self) -> &str {
+        self.address.trim_end_matches('/')
+    }
+
+    pub fn host_label(&self) -> &str {
+        self.normalized_address()
+            .strip_prefix("https://")
+            .or_else(|| self.normalized_address().strip_prefix("http://"))
+            .unwrap_or(self.normalized_address())
+    }
+}
+
+/// 内置最新可用（`kind == 2`）SideStore Anisette 服务器兜底列表，默认优先 `SideStore (New)`。
+pub fn default_anisette_servers() -> Vec<AnisetteServer> {
+    [
+        ("SideStore (New)", DEFAULT_ANISETTE_SERVER_URL),
+        ("SideStore", "https://ani.sidestore.io"),
+        ("SideStore (.app)", "https://ani.sidestore.app"),
+        ("SideStore (.zip)", "https://ani.sidestore.zip"),
+        ("SideStore (.xyz)", "https://ani.846969.xyz"),
+        ("jkcoxson", "https://mac-ani.jkcoxson.com"),
+    ]
+    .into_iter()
+    .map(|(name, address)| AnisetteServer {
+        name: name.to_owned(),
+        address: address.to_owned(),
+    })
+    .collect()
+}
+
+#[derive(Deserialize)]
+struct SideStoreServerEntry {
+    name: String,
+    address: String,
+    #[serde(default)]
+    kind: u8,
+}
+
+#[derive(Deserialize)]
+struct SideStoreServersManifest {
+    #[serde(default)]
+    servers: Vec<SideStoreServerEntry>,
+}
+
+/// 解析 `servers.sidestore.io/servers.json`，仅保留最新 `kind >= 2` 且为 HTTPS 的服务器，
+/// 并将 `SideStore (New)`（`https://new.ani.sidestore.io`）置顶作为默认项。
+pub fn parse_sidestore_servers(json: &str) -> Result<Vec<AnisetteServer>> {
+    let manifest: SideStoreServersManifest =
+        serde_json::from_str(json).context("解析 SideStore Anisette 服务器列表失败")?;
+    let mut seen = HashSet::new();
+    let mut servers = Vec::new();
+    for entry in manifest.servers {
+        if entry.kind < 2 {
+            continue;
+        }
+        let name = entry.name.trim();
+        let address = entry.address.trim().trim_end_matches('/');
+        if name.is_empty() || !address.starts_with("https://") {
+            continue;
+        }
+        let key = address.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        servers.push(AnisetteServer {
+            name: name.to_owned(),
+            address: address.to_owned(),
+        });
+    }
+    prioritize_default_anisette_server(&mut servers);
+    Ok(servers)
+}
+
+fn prioritize_default_anisette_server(servers: &mut Vec<AnisetteServer>) {
+    if let Some(pos) = servers.iter().position(|s| {
+        s.normalized_address()
+            .eq_ignore_ascii_case(DEFAULT_ANISETTE_SERVER_URL)
+            || s.name.to_ascii_lowercase().contains("new")
+    }) && pos > 0
+    {
+        let default_server = servers.remove(pos);
+        servers.insert(0, default_server);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    Healthy,
+    InvalidResponse,
+    Unreachable,
+}
+
+fn probe_anisette_server(address: &str) -> ProbeOutcome {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout(Duration::from_secs(4))
+        .user_agent(concat!("Lycoris/", env!("CARGO_PKG_VERSION")))
+        .build();
+    let url = format!("{}/", address.trim_end_matches('/'));
+    match agent.get(&url).set("Accept", "application/json").call() {
+        Ok(resp) => match resp.into_string() {
+            Ok(body) if am_auth::gsa::parse_anisette_json(&body).is_some() => ProbeOutcome::Healthy,
+            _ => ProbeOutcome::InvalidResponse,
+        },
+        Err(ureq::Error::Status(_, _)) => ProbeOutcome::InvalidResponse,
+        Err(_) => ProbeOutcome::Unreachable,
+    }
+}
+
+/// 在线拉取 `https://servers.sidestore.io/servers.json` 并筛选最新可用的 `kind >= 2` 服务器。
+/// 剔除返回错误状态码或非法响应的节点；始终保留 `SideStore (New)` 作为首项默认选择。
+pub async fn fetch_anisette_servers() -> Result<Vec<AnisetteServer>> {
+    tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(8))
+            .timeout(Duration::from_secs(10))
+            .user_agent(concat!("Lycoris/", env!("CARGO_PKG_VERSION")))
+            .build();
+        let body = agent
+            .get(SIDESTORE_SERVERS_URL)
+            .set("Accept", "application/json")
+            .call()
+            .context("请求 SideStore Anisette 服务器清单失败")?
+            .into_string()
+            .context("读取 SideStore Anisette 服务器清单失败")?;
+        let candidates = parse_sidestore_servers(&body)?;
+        if candidates.is_empty() {
+            return Ok(default_anisette_servers());
+        }
+
+        // 并发探活：过滤掉返回 HTTP 4xx/5xx 或空/无效 JSON 的不可用节点（如异常的社区节点），
+        // 同时保留网络仅超时或默认指定的 SideStore (New) 以便代理环境下使用。
+        let probed: Vec<(AnisetteServer, ProbeOutcome)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = candidates
+                .into_iter()
+                .map(|server| {
+                    scope.spawn(move || {
+                        let outcome = probe_anisette_server(server.normalized_address());
+                        (server, outcome)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        });
+
+        let mut filtered: Vec<AnisetteServer> = probed
+            .into_iter()
+            .filter_map(|(server, outcome)| {
+                let is_default = server
+                    .normalized_address()
+                    .eq_ignore_ascii_case(DEFAULT_ANISETTE_SERVER_URL);
+                if is_default || outcome != ProbeOutcome::InvalidResponse {
+                    Some(server)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        prioritize_default_anisette_server(&mut filtered);
+        if filtered.is_empty() {
+            Ok(default_anisette_servers())
+        } else {
+            Ok(filtered)
+        }
+    })
+    .await
+    .context("拉取 Anisette 服务器列表任务异常退出")?
+}
 
 /// 账号会话的轻量只读摘要（供 UI 显示与缓存隔离，不含敏感凭据）。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -213,6 +399,7 @@ pub enum LoginEvent {
 pub async fn run_apple_id_login(
     apple_id: String,
     password: String,
+    anisette_url: Option<String>,
     events: mpsc::UnboundedSender<LoginEvent>,
 ) -> LoginPromptChannel {
     let (two_fa_tx, two_fa_rx) = std_mpsc::channel::<Option<String>>();
@@ -228,9 +415,23 @@ pub async fn run_apple_id_login(
             let _ = events.send(LoginEvent::Failed("请输入 Apple ID 和密码".to_owned()));
             return;
         }
-        let _ = events.send(LoginEvent::Status(
-            "正在配置原生 ADI 设备身份并连接 Apple GrandSlam…".to_owned(),
-        ));
+        let chosen_url = anisette_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(DEFAULT_ANISETTE_SERVER_URL)
+            .trim_end_matches('/')
+            .to_owned();
+        let anisette_source = if std::env::var_os("AM_ANISETTE_URL").is_some()
+            || std::env::var_os("AM_ANISETTE_MD").is_some()
+        {
+            am_auth::gsa::AnisetteSource::from_env()
+        } else {
+            am_auth::gsa::AnisetteSource::Url(chosen_url.clone())
+        };
+        let _ = events.send(LoginEvent::Status(format!(
+            "正在连接 Anisette（{chosen_url}）与 Apple GrandSlam…"
+        )));
         let mut session = match AuthSession::load() {
             Ok(session) => session,
             Err(error) => {
@@ -239,9 +440,10 @@ pub async fn run_apple_id_login(
             }
         };
 
-        let result = session.login_with_store_password(
+        let result = session.login_with_store_password_and_anisette(
             &trimmed_id,
             &password,
+            &anisette_source,
             |push_status| {
                 let _ = events.send(LoginEvent::NeedsTwoFa { push_status });
                 match two_fa_rx.recv() {
@@ -275,9 +477,10 @@ pub async fn run_apple_id_login(
                     || raw.contains("-29004")
                     || raw.contains("-80009")
                     || raw.contains("503")
+                    || raw.contains("Anisette")
                     || raw.contains("anisette")
                 {
-                    "（Apple 设备验证服务暂时拒绝或不可用，可稍后重试、配置 AM_ANISETTE_URL，或点击下方「改用 media-user-token 快捷登录」）"
+                    "（可尝试切换上方其他 Anisette 服务器后重试，或点击下方「改用 media-user-token 快捷登录」）"
                 } else {
                     ""
                 };
@@ -363,5 +566,31 @@ mod tests {
         let revoked = session.revoke().unwrap();
         assert!(Arc::ptr_eq(&snap, &revoked));
         assert!(session.snapshot().is_none());
+    }
+
+    #[test]
+    fn parse_sidestore_servers_filters_to_latest_and_defaults_to_new() {
+        let json = r#"{
+            "servers": [
+                { "name": "SideStore", "address": "https://ani.sidestore.io", "kind": 2 },
+                { "name": "SideStore (New)", "address": "https://new.ani.sidestore.io/", "kind": 2 },
+                { "name": "jkcoxson", "address": "https://mac-ani.jkcoxson.com", "kind": 2 },
+                { "name": "jkcoxson (Windows ADI)", "address": "https://ani.jkcoxson.com", "kind": 1 },
+                { "name": "Macley", "address": "http://5.249.163.88:6969", "kind": 0 },
+                { "name": "InsecureV3", "address": "http://insecure.example.com", "kind": 2 },
+                { "name": "DuplicateNew", "address": "https://new.ani.sidestore.io", "kind": 2 }
+            ]
+        }"#;
+        let servers = parse_sidestore_servers(json).unwrap();
+        let urls: Vec<&str> = servers.iter().map(|s| s.address.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://new.ani.sidestore.io",
+                "https://ani.sidestore.io",
+                "https://mac-ani.jkcoxson.com",
+            ]
+        );
+        assert_eq!(servers[0].name, "SideStore (New)");
     }
 }

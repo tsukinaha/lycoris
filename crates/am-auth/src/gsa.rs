@@ -328,52 +328,65 @@ impl AnisetteSource {
 
     /// A fresh pair for one request.
     pub fn get(&self) -> Option<Anisette> {
+        match self.get_checked() {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("amdc: anisette unavailable: {e}");
+                None
+            }
+        }
+    }
+
+    /// A fresh pair for one request, surfacing remote anisette server errors
+    /// explicitly so callers can show actionable diagnostics instead of falling
+    /// back to a headerless login that Apple rejects with an opaque code.
+    pub fn get_checked(&self) -> Result<Option<Anisette>, AuthError> {
         match self {
-            Self::None => None,
+            Self::None => Ok(None),
             Self::Static {
                 md,
                 md_m,
                 rinfo,
                 lu,
                 device_id,
-            } => Some(Anisette {
+            } => Ok(Some(Anisette {
                 md: md.clone(),
                 md_m: md_m.clone(),
                 rinfo: (*rinfo).to_string(),
                 local_user: lu.clone(),
                 device_id: device_id.clone(),
                 client_info: None,
-            }),
-            Self::Url(base) => fetch_anisette(base),
+            })),
+            Self::Url(base) => fetch_anisette_checked(base)
+                .map(Some)
+                .map_err(|e| AuthError::Protocol(format!("Anisette 服务器 ({base}) 不可用：{e}"))),
             Self::Adi(dir) => match crate::adi_online::anisette(dir) {
-                Ok(pair) => Some(pair),
+                Ok(pair) => Ok(Some(pair)),
                 Err(e) => {
                     eprintln!("amdc: native ADI anisette unavailable: {e}");
-                    None
+                    Ok(None)
                 }
             },
         }
     }
 }
 
-/// One HTTP fetch from an anisette server's V1 route (`GET <base>/`).
-///
-/// Only `/` exists: the V3 surface (`/v3/provisioning_session` +
-/// `/v3/get_headers`) is a per-client provisioning handshake that needs
-/// a native ADI, which is the default path; this function only serves
-/// an explicit `AM_ANISETTE_URL` override. A server's V1 route
-/// provisions a **fresh machine per request**, so callers fetch once per
-/// exchange and reuse the pair (see [`login`]) — never per request.
-fn fetch_anisette(base: &str) -> Option<Anisette> {
+/// One HTTP fetch from an anisette server's root route (`GET <base>/`).
+fn fetch_anisette_checked(base: &str) -> Result<Anisette, String> {
     let agent = crate::https::apple_agent();
-    let resp = match agent.get(&format!("{base}/")).call() {
+    let url = format!("{}/", base.trim_end_matches('/'));
+    let resp = match agent
+        .get(&url)
+        .set("User-Agent", concat!("Lycoris/", env!("CARGO_PKG_VERSION")))
+        .set("Accept", "application/json")
+        .call()
+    {
         Ok(r) => r,
-        Err(_) => return None,
+        Err(ureq::Error::Status(code, _)) => return Err(format!("HTTP {code}")),
+        Err(e) => return Err(e.to_string()),
     };
-    let Ok(body) = resp.into_string() else {
-        return None;
-    };
-    parse_anisette_json(&body)
+    let body = resp.into_string().map_err(|e| e.to_string())?;
+    parse_anisette_json(&body).ok_or_else(|| "响应缺少有效的 X-Apple-I-MD / X-Apple-I-MD-M 字段".into())
 }
 
 fn same_machine(original: &Anisette, refreshed: &Anisette) -> bool {
@@ -437,7 +450,7 @@ fn login_identity(anisette: Option<&Anisette>) -> AnisetteIdentity {
 }
 
 /// Parse an anisette server's JSON answer (flat or under `headers`).
-fn parse_anisette_json(body: &str) -> Option<Anisette> {
+pub fn parse_anisette_json(body: &str) -> Option<Anisette> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let root = v.get("headers").unwrap_or(&v);
     let md = root.get("X-Apple-I-MD")?.as_str()?.trim().to_string();
@@ -1366,7 +1379,7 @@ where
     let username = normalize_apple_id(username);
     let username = username.as_str();
     let agent: Arc<ureq::Agent> = Arc::new(crate::https::apple_agent());
-    let mut anisette_pair = anisette.get();
+    let mut anisette_pair = anisette.get_checked()?;
     let mut spd = match authenticate(&agent, username, password, device, anisette_pair.as_ref()) {
         Ok(spd) => spd,
         Err(AuthError::Apple(ec @ (-29004 | -22410), _))

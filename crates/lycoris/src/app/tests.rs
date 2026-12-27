@@ -1529,7 +1529,8 @@ fn test_login_screen_clicks_and_inputs_work(cx: &mut TestAppContext) {
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let view_slot_clone = view_slot.clone();
     let (root, cx) = cx.add_window_view(move |window, cx| {
-        let settings = AppSettings::default();
+        let mut settings = AppSettings::default();
+        settings.check_updates_on_startup = false;
         let fonts = AppFonts {
             ui: font("sans-serif"),
             monospace: font("monospace"),
@@ -1564,12 +1565,39 @@ fn test_login_screen_clicks_and_inputs_work(cx: &mut TestAppContext) {
     let apple_id_bounds = cx
         .debug_bounds("login-apple-id-input")
         .expect("apple id input bounds");
-    let switch_bounds = cx
-        .debug_bounds("login-switch-method")
-        .expect("switch method button bounds");
+    let anisette_picker_bounds = cx
+        .debug_bounds("login-anisette-picker")
+        .expect("anisette server picker bounds");
     let submit_bounds = cx
         .debug_bounds("login-apple-id-submit")
         .expect("submit button bounds");
+
+    // 默认选中 SideStore (New) (https://new.ani.sidestore.io)，且列表只保留最新可用节点。
+    assert_eq!(
+        view.read_with(cx, |view, cx| view
+            .account
+            .read(cx)
+            .selected_anisette_url()
+            .to_owned()),
+        lycoris_api::DEFAULT_ANISETTE_SERVER_URL
+    );
+    assert!(
+        view.read_with(cx, |view, cx| view.account.read(cx).anisette_servers().len()) >= 2
+    );
+
+    // 点击 Anisette 服务器下拉菜单并通过键盘选择下一项。
+    cx.simulate_click(anisette_picker_bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    assert_ne!(
+        view.read_with(cx, |view, cx| view
+            .account
+            .read(cx)
+            .selected_anisette_url()
+            .to_owned()),
+        lycoris_api::DEFAULT_ANISETTE_SERVER_URL
+    );
 
     // 点击 Apple ID 输入框并输入，按回车自动聚焦密码框。
     cx.simulate_click(apple_id_bounds.center(), gpui::Modifiers::none());
@@ -1589,7 +1617,10 @@ fn test_login_screen_clicks_and_inputs_work(cx: &mut TestAppContext) {
         "请输入 Apple ID 和密码"
     );
 
-    // 再次点击账号输入框按 Enter 跳转到密码框并输入密码。
+    // 再次点击账号输入框按 Enter 跳转到密码框并输入密码（提示文案出现后卡片高度变化，需重新读取坐标）。
+    let apple_id_bounds = cx
+        .debug_bounds("login-apple-id-input")
+        .expect("apple id input bounds after validation message");
     cx.simulate_click(apple_id_bounds.center(), gpui::Modifiers::none());
     cx.run_until_parked();
     cx.simulate_keystrokes("enter");
@@ -1644,6 +1675,9 @@ fn test_login_screen_clicks_and_inputs_work(cx: &mut TestAppContext) {
         window.refresh();
     });
     cx.run_until_parked();
+    let switch_bounds = cx
+        .debug_bounds("login-switch-method")
+        .expect("switch method button bounds");
     cx.simulate_click(switch_bounds.center(), gpui::Modifiers::none());
     cx.run_until_parked();
     assert!(

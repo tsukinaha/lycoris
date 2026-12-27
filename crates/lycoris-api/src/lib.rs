@@ -10,8 +10,10 @@ mod models;
 mod playback;
 
 pub use account::{
-    AppleAccountSummary, CredentialSession, LoginEvent, LoginPromptChannel, new_client_guid,
-    run_apple_id_login, run_token_login,
+    AnisetteServer, AppleAccountSummary, CredentialSession, DEFAULT_ANISETTE_SERVER_URL,
+    LoginEvent, LoginPromptChannel, SIDESTORE_SERVERS_URL, default_anisette_servers,
+    fetch_anisette_servers, new_client_guid, parse_sidestore_servers, run_apple_id_login,
+    run_token_login,
 };
 pub use client::ProtocolClient;
 pub use models::{
