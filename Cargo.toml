@@ -1,0 +1,124 @@
+[workspace]
+members = [
+    "crates/am-auth",
+    "crates/am-fp",
+    "crates/am-media",
+    "crates/am-wv",
+    "crates/lycoris",
+    "crates/lycoris-api",
+    "crates/lycoris-audio",
+    "crates/lycoris-lyrics",
+]
+default-members = ["crates/lycoris"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+am-auth = { path = "crates/am-auth" }
+am-fp = { path = "crates/am-fp" }
+am-media = { path = "crates/am-media" }
+am-wv = { path = "crates/am-wv" }
+anyhow = "1.0"
+arc-swap = "1.9"
+ashpd = { version = "0.13.13", default-features = false, features = ["inhibit"] }
+base64 = "0.22"
+bytes = "1"
+directories = "6.0"
+fast_image_resize = { version = "6.1", default-features = false, features = [
+    "image",
+] }
+flate2 = { version = "1", features = ["zlib-rs"] }
+futures-util = "0.3"
+gpui = "=0.3.0"
+gpui-base = "=1.0.0"
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+gpui-platform = { package = "gpui_platform", version = "=0.3.0", features = [
+    "font-kit",
+    "runtime_shaders",
+    "wayland",
+    "x11",
+] }
+hashbrown = { version = "0.17", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ksni = { version = "0.3.7", features = ["blocking"] }
+lru = "0.18.5"
+lycoris-api = { path = "crates/lycoris-api" }
+lycoris-audio = { path = "crates/lycoris-audio" }
+lycoris-lyrics = { path = "crates/lycoris-lyrics" }
+mpris-server = { version = "0.10.0", default-features = false, features = ["tokio"] }
+palette = { version = "0.7.7", default-features = false, features = ["std"] }
+parking_lot = "0.12"
+plist = "1"
+quick-xml = "0.41"
+rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = [
+    "brotli",
+    "form",
+    "gzip",
+    "json",
+    "query",
+    "rustls-no-provider",
+    "stream",
+    "zstd",
+] }
+resvg = "0.46"
+rodio = "0.23.0"
+rustls = { version = "0.23.46", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+smallvec = "1"
+stream-download = { version = "0.24.4", default-features = false }
+# 开启 opt-simd 与 alac/aac/isomp4，使 rodio 底层 symphonia 原生纯 Rust 解码 Apple Music ALAC 与 AAC fMP4。
+symphonia = { version = "0.5.5", default-features = false, features = [
+    "aac",
+    "alac",
+    "isomp4",
+    "opt-simd",
+] }
+temari = "0.3"
+thiserror = "2"
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+tray-icon = { version = "0.26.1", default-features = false }
+ureq = { version = "2", features = ["cookies"] }
+uuid = { version = "1.29", features = ["v4"] }
+wana_kana = { version = "5.0", default-features = false }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zbus_systemd = { version = "0.26200.0", default-features = false, features = ["login1", "zbus-async-tokio"] }
+
+[patch.crates-io]
+gpui = { git = "https://github.com/amtoaer/gpui", rev = "66aab618a3cd529ea6558d0d1f80e650bf857a90" }
+gpui_platform = { git = "https://github.com/amtoaer/gpui", rev = "66aab618a3cd529ea6558d0d1f80e650bf857a90" }
+gpui_platform_apple = { git = "https://github.com/amtoaer/gpui", rev = "66aab618a3cd529ea6558d0d1f80e650bf857a90" }
+gpui-macros = { git = "https://github.com/amtoaer/gpui", rev = "66aab618a3cd529ea6558d0d1f80e650bf857a90" }
+gpui_sum_tree = { git = "https://github.com/amtoaer/gpui", rev = "66aab618a3cd529ea6558d0d1f80e650bf857a90" }
+gpui-base = { git = "https://github.com/amtoaer/gpui-kit", rev = "e8ba603790af686b14a7e79ff0bbda1156ec79fd" }
+gpui-component = { git = "https://github.com/amtoaer/gpui-kit", rev = "e8ba603790af686b14a7e79ff0bbda1156ec79fd" }
+gpui-kit-assets = { git = "https://github.com/amtoaer/gpui-kit", rev = "e8ba603790af686b14a7e79ff0bbda1156ec79fd" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."gpui"]
+opt-level = 2
+
+[profile.dev.package."gpui-component"]
+opt-level = 2
+
+[profile.dev.package."gpui-base"]
+opt-level = 2
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
