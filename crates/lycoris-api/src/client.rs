@@ -23,6 +23,7 @@ pub struct ProtocolClient {
 impl ProtocolClient {
     pub fn new() -> Result<Self> {
         let mut builder = ureq::AgentBuilder::new()
+            .resolver(am_auth::https::ResilientResolver)
             .timeout_connect(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
             .user_agent("Music/5.0.2");

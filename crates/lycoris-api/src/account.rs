@@ -117,6 +117,7 @@ enum ProbeOutcome {
 
 fn probe_anisette_server(address: &str) -> ProbeOutcome {
     let mut builder = ureq::AgentBuilder::new()
+        .resolver(am_auth::https::ResilientResolver)
         .timeout_connect(Duration::from_secs(4))
         .timeout(Duration::from_secs(4))
         .user_agent(concat!("Lycoris/", env!("CARGO_PKG_VERSION")));
@@ -140,6 +141,7 @@ fn probe_anisette_server(address: &str) -> ProbeOutcome {
 pub async fn fetch_anisette_servers() -> Result<Vec<AnisetteServer>> {
     tokio::task::spawn_blocking(move || {
         let mut builder = ureq::AgentBuilder::new()
+            .resolver(am_auth::https::ResilientResolver)
             .timeout_connect(Duration::from_secs(8))
             .timeout(Duration::from_secs(10))
             .user_agent(concat!("Lycoris/", env!("CARGO_PKG_VERSION")));
