@@ -116,11 +116,14 @@ enum ProbeOutcome {
 }
 
 fn probe_anisette_server(address: &str) -> ProbeOutcome {
-    let agent = ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(4))
         .timeout(Duration::from_secs(4))
-        .user_agent(concat!("Lycoris/", env!("CARGO_PKG_VERSION")))
-        .build();
+        .user_agent(concat!("Lycoris/", env!("CARGO_PKG_VERSION")));
+    if let Some(proxy) = am_auth::https::env_proxy() {
+        builder = builder.proxy(proxy);
+    }
+    let agent = builder.build();
     let url = format!("{}/", address.trim_end_matches('/'));
     match agent.get(&url).set("Accept", "application/json").call() {
         Ok(resp) => match resp.into_string() {
@@ -136,11 +139,14 @@ fn probe_anisette_server(address: &str) -> ProbeOutcome {
 /// 剔除返回错误状态码或非法响应的节点；始终保留 `SideStore (New)` 作为首项默认选择。
 pub async fn fetch_anisette_servers() -> Result<Vec<AnisetteServer>> {
     tokio::task::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new()
+        let mut builder = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(8))
             .timeout(Duration::from_secs(10))
-            .user_agent(concat!("Lycoris/", env!("CARGO_PKG_VERSION")))
-            .build();
+            .user_agent(concat!("Lycoris/", env!("CARGO_PKG_VERSION")));
+        if let Some(proxy) = am_auth::https::env_proxy() {
+            builder = builder.proxy(proxy);
+        }
+        let agent = builder.build();
         let body = agent
             .get(SIDESTORE_SERVERS_URL)
             .set("Accept", "application/json")

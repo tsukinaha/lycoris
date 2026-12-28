@@ -22,12 +22,16 @@ pub struct ProtocolClient {
 
 impl ProtocolClient {
     pub fn new() -> Result<Self> {
-        let agent = ureq::AgentBuilder::new()
+        let mut builder = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
-            .user_agent("Music/5.0.2")
-            .build();
-        Ok(Self { agent })
+            .user_agent("Music/5.0.2");
+        if let Some(proxy) = am_auth::https::env_proxy() {
+            builder = builder.proxy(proxy);
+        }
+        Ok(Self {
+            agent: builder.build(),
+        })
     }
 
     pub(crate) fn agent(&self) -> &ureq::Agent {

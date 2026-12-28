@@ -55,6 +55,44 @@ pub fn system_ca_bundle() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Parse a proxy URL from standard environment variables, supporting `http://`,
+/// `socks5://`, `socks5h://` (normalized to `socks5://`), `socks4://`, and `socks4a://`.
+pub fn env_proxy() -> Option<ureq::Proxy> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        let Ok(raw) = std::env::var(key) else {
+            continue;
+        };
+        if let Some(proxy) = parse_proxy_url(&raw) {
+            return Some(proxy);
+        }
+    }
+    None
+}
+
+fn parse_proxy_url(raw: &str) -> Option<ureq::Proxy> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix("socks5h://") {
+        format!("socks5://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("SOCKS5H://") {
+        format!("socks5://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("http://{rest}")
+    } else {
+        trimmed.to_owned()
+    };
+    ureq::Proxy::new(normalized).ok()
+}
+
 fn build(redirects: u32) -> ureq::Agent {
     static CONFIG: std::sync::LazyLock<Arc<rustls::ClientConfig>> =
         std::sync::LazyLock::new(|| {
@@ -83,19 +121,22 @@ fn build(redirects: u32) -> ureq::Agent {
                     .with_no_client_auth(),
             )
         });
-    ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .tls_config(CONFIG.clone())
         .redirects(redirects)
         .max_idle_connections(0)
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(30))
-        .timeout_write(std::time::Duration::from_secs(15))
-        // ureq's `cookies` feature gives the agent an in-memory jar by
-        // default. It matters here: the GrandSlam login sets `.apple.com`
-        // account cookies, and the store endpoints (apiToken,
-        // createMusicToken) authenticate the session with them. Without
-        // the jar every request starts unauthenticated.
-        .build()
+        .timeout_write(std::time::Duration::from_secs(15));
+    if let Some(proxy) = env_proxy() {
+        builder = builder.proxy(proxy);
+    }
+    // ureq's `cookies` feature gives the agent an in-memory jar by
+    // default. It matters here: the GrandSlam login sets `.apple.com`
+    // account cookies, and the store endpoints (apiToken,
+    // createMusicToken) authenticate the session with them. Without
+    // the jar every request starts unauthenticated.
+    builder.build()
 }
 
 #[cfg(test)]
@@ -116,5 +157,13 @@ mod tests {
             ))
             .expect("Apple Root CA - G3 DER");
         assert_eq!(roots.len(), 2);
+    }
+
+    #[test]
+    fn parse_proxy_url_accepts_http_socks5_and_socks5h() {
+        assert!(parse_proxy_url("http://127.0.0.1:7890").is_some());
+        assert!(parse_proxy_url("socks5://127.0.0.1:7890").is_some());
+        assert!(parse_proxy_url("socks5h://127.0.0.1:7890").is_some());
+        assert!(parse_proxy_url("   ").is_none());
     }
 }
