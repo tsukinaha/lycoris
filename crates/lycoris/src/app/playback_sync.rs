@@ -136,12 +136,16 @@ impl Playback {
                     MprisLoopStatus::Track => RepeatMode::One,
                     MprisLoopStatus::Playlist => RepeatMode::All,
                 };
+                let quality = self.preferences.read(cx).settings.playback_quality;
+                self.state.reconcile_preload(quality, Instant::now());
                 self.persist_playback_options(cx);
                 self.sync_mpris(false, cx);
                 cx.notify();
             }
             MprisCommand::SetShuffle(shuffle) => {
                 self.state.set_shuffle(shuffle);
+                let quality = self.preferences.read(cx).settings.playback_quality;
+                self.state.reconcile_preload(quality, Instant::now());
                 self.persist_playback_options(cx);
                 self.sync_mpris(false, cx);
                 cx.notify();
@@ -267,6 +271,8 @@ impl Playback {
                 .is_some_and(AudioPlayer::is_empty);
         if ended {
             self.play_next(true, cx);
+        } else {
+            self.maybe_preload_next(cx);
         }
         if self.state.current_track.is_some()
             && self.state.last_persisted_at.elapsed() >= PLAYBACK_PERSIST_INTERVAL

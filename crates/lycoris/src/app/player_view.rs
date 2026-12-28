@@ -894,6 +894,10 @@ impl LyruneView {
             }
             PlayerAction::Shuffle => self.playback.update(cx, |playback, cx| {
                 playback.state.set_shuffle(!playback.state.shuffle);
+                let quality = playback.preferences.read(cx).settings.playback_quality;
+                playback
+                    .state
+                    .reconcile_preload(quality, std::time::Instant::now());
                 playback.persist_playback_options(cx);
                 #[cfg(target_os = "linux")]
                 playback.sync_mpris(false, cx);
@@ -928,22 +932,21 @@ impl LyruneView {
                     self.account.read(cx).credential.clone(),
                 ) {
                     self.lyrics.update(cx, |lyrics, cx| {
-                        lyrics.ensure_track_lyrics(
-                            client,
-                            credential,
-                            track,
-                            false,
-                            self.playback.downgrade(),
-                            cx,
-                        )
+                        lyrics.prefetch_track_lyrics(client, credential, track, cx);
                     });
                 }
+                self.playback
+                    .update(cx, |playback, cx| playback.preload_next_now(cx));
             }
             PlayerAction::Next => self
                 .playback
                 .update(cx, |playback, cx| playback.play_next(false, cx)),
             PlayerAction::Repeat => self.playback.update(cx, |playback, cx| {
                 playback.state.repeat_mode = playback.state.repeat_mode.next();
+                let quality = playback.preferences.read(cx).settings.playback_quality;
+                playback
+                    .state
+                    .reconcile_preload(quality, std::time::Instant::now());
                 playback.persist_playback_options(cx);
                 #[cfg(target_os = "linux")]
                 playback.sync_mpris(false, cx);

@@ -11,9 +11,29 @@ use crate::cache::{CachedAudioSource, PreparedStream};
 
 type StreamingDecoder = Decoder<BufReader<CachedAudioSource>>;
 
+struct CancelOnDrop(Option<CancellationToken>);
+
+impl CancelOnDrop {
+    fn new(token: Option<CancellationToken>) -> Self {
+        Self(token)
+    }
+
+    fn into_inner(mut self) -> Option<CancellationToken> {
+        self.0.take()
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.cancel();
+        }
+    }
+}
+
 pub struct PreparedPlayback {
     decoder: StreamingDecoder,
-    cancellation: Option<CancellationToken>,
+    cancellation: CancelOnDrop,
     position_offset: Duration,
 }
 
@@ -107,7 +127,7 @@ impl PreparedPlayback {
 
         Ok(Self {
             decoder,
-            cancellation: stream.cancellation,
+            cancellation: CancelOnDrop::new(stream.cancellation),
             position_offset,
         })
     }
@@ -161,6 +181,7 @@ impl AudioPlayer {
             cancellation,
             position_offset,
         } = playback;
+        let cancellation = cancellation.into_inner();
         *self
             .position
             .lock()
@@ -408,5 +429,23 @@ mod tests {
             .with_seekable(false)
             .build();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn cancel_on_drop_cancels_unless_disarmed() {
+        let dropped_token = CancellationToken::new();
+        {
+            let _guard = CancelOnDrop::new(Some(dropped_token.clone()));
+            assert!(!dropped_token.is_cancelled());
+        }
+        assert!(dropped_token.is_cancelled());
+
+        let kept_token = CancellationToken::new();
+        let disarmed = {
+            let guard = CancelOnDrop::new(Some(kept_token.clone()));
+            guard.into_inner()
+        };
+        assert!(!kept_token.is_cancelled());
+        assert!(disarmed.is_some());
     }
 }

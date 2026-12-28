@@ -7,7 +7,8 @@ use anyhow::Context as _;
 use gpui::{Context, Entity, EventEmitter};
 use lycoris_api::{PlaylistPage, ProtocolClient, Quality, Track, UserPlaylistId};
 use lycoris_audio::{
-    AudioCache, AudioPlayer, PlaybackLoadEvent, PlaybackLocation, prepare_playback,
+    AudioCache, AudioPlayer, PlaybackLoadEvent, PlaybackLocation, PreparedPlayback,
+    prepare_playback,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -31,6 +32,183 @@ use crate::singleflight::SingleFlight;
 use crate::{inhibit::InhibitHandle, mpris::MprisHandle};
 
 const TRACK_PRESENTATION_TIMEOUT: Duration = Duration::from_millis(450);
+const PRELOAD_MIN_ELAPSED: Duration = Duration::from_secs(5);
+const PRELOAD_REMAINING_THRESHOLD: Duration = Duration::from_secs(25);
+const PRELOAD_READY_TTL: Duration = Duration::from_secs(10 * 60);
+
+type PreparedPlaybackResult = anyhow::Result<(PreparedPlayback, PlaybackLocation, Vec<Quality>)>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreloadKey {
+    pub(super) track_mid: String,
+    pub(super) quality: Quality,
+}
+
+pub(super) struct PreloadedPlayback {
+    pub(super) playback: PreparedPlayback,
+    pub(super) location: PlaybackLocation,
+    pub(super) available_qualities: Vec<Quality>,
+    pub(super) prepared_at: Instant,
+}
+
+enum PreloadEntry {
+    InFlight {
+        key: PreloadKey,
+        generation: u64,
+        cancel: CancellationToken,
+        adopter: Option<oneshot::Sender<PreparedPlaybackResult>>,
+    },
+    Ready {
+        key: PreloadKey,
+        prepared: PreloadedPlayback,
+    },
+    Failed {
+        key: PreloadKey,
+    },
+}
+
+enum PreloadClaim {
+    Ready(PreloadedPlayback),
+    Adopted {
+        rx: oneshot::Receiver<PreparedPlaybackResult>,
+        cancel: CancellationToken,
+    },
+    Miss,
+}
+
+#[derive(Default)]
+pub(super) struct TrackPreload {
+    generation: u64,
+    entry: Option<PreloadEntry>,
+}
+
+impl TrackPreload {
+    pub(super) fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(PreloadEntry::InFlight { cancel, .. }) = self.entry.take() {
+            cancel.cancel();
+        }
+    }
+
+    pub(super) fn reconcile(&mut self, target: Option<&PreloadKey>, now: Instant) {
+        let keep = match (&self.entry, target) {
+            (Some(PreloadEntry::InFlight { key, .. }), Some(target)) => key == target,
+            (Some(PreloadEntry::Ready { key, prepared }), Some(target)) => {
+                key == target && now.saturating_duration_since(prepared.prepared_at) < PRELOAD_READY_TTL
+            }
+            (Some(PreloadEntry::Failed { key }), Some(target)) => key == target,
+            _ => false,
+        };
+        if !keep && self.entry.is_some() {
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn needs_start(&self, target: &PreloadKey, now: Instant) -> bool {
+        match &self.entry {
+            None => true,
+            Some(PreloadEntry::InFlight { key, .. }) | Some(PreloadEntry::Failed { key }) => {
+                key != target
+            }
+            Some(PreloadEntry::Ready { key, prepared }) => {
+                key != target
+                    || now.saturating_duration_since(prepared.prepared_at) >= PRELOAD_READY_TTL
+            }
+        }
+    }
+
+    pub(super) fn begin(&mut self, key: PreloadKey) -> (u64, CancellationToken) {
+        self.invalidate();
+        let generation = self.generation;
+        let cancel = CancellationToken::new();
+        self.entry = Some(PreloadEntry::InFlight {
+            key,
+            generation,
+            cancel: cancel.clone(),
+            adopter: None,
+        });
+        (generation, cancel)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        generation: u64,
+        result: PreparedPlaybackResult,
+        now: Instant,
+    ) {
+        let matches = matches!(
+            &self.entry,
+            Some(PreloadEntry::InFlight { generation: current, .. }) if *current == generation
+        );
+        if !matches {
+            return;
+        }
+        let Some(PreloadEntry::InFlight { key, adopter, .. }) = self.entry.take() else {
+            return;
+        };
+        if let Some(tx) = adopter {
+            let _ = tx.send(result);
+            return;
+        }
+        match result {
+            Ok((playback, location, available_qualities)) => {
+                self.entry = Some(PreloadEntry::Ready {
+                    key,
+                    prepared: PreloadedPlayback {
+                        playback,
+                        location,
+                        available_qualities,
+                        prepared_at: now,
+                    },
+                });
+            }
+            Err(_) => {
+                // 预加载失败保持静默，记录 key 避免同一首歌在 tick 中反复重刷接口。
+                self.entry = Some(PreloadEntry::Failed { key });
+            }
+        }
+    }
+
+    fn take_or_adopt(&mut self, target: &PreloadKey, now: Instant) -> PreloadClaim {
+        match &mut self.entry {
+            Some(PreloadEntry::Ready { key, prepared })
+                if key == target
+                    && now.saturating_duration_since(prepared.prepared_at) < PRELOAD_READY_TTL =>
+            {
+                let Some(PreloadEntry::Ready { prepared, .. }) = self.entry.take() else {
+                    unreachable!()
+                };
+                PreloadClaim::Ready(prepared)
+            }
+            Some(PreloadEntry::InFlight {
+                key,
+                cancel,
+                adopter,
+                ..
+            }) if key == target && adopter.is_none() => {
+                let (tx, rx) = oneshot::channel();
+                *adopter = Some(tx);
+                PreloadClaim::Adopted {
+                    rx,
+                    cancel: cancel.clone(),
+                }
+            }
+            _ => {
+                self.invalidate();
+                PreloadClaim::Miss
+            }
+        }
+    }
+}
+
+pub(super) fn should_trigger_preload(position: Duration, duration: Option<Duration>) -> bool {
+    if position >= PRELOAD_MIN_ELAPSED {
+        return true;
+    }
+    duration.is_some_and(|total| {
+        !total.is_zero() && total.saturating_sub(position) <= PRELOAD_REMAINING_THRESHOLD
+    })
+}
 
 enum SourceEnd {
     Reload,
@@ -127,6 +305,7 @@ impl Playback {
     pub(super) fn invalidate_session(&mut self) {
         self.state.queue_generation = self.state.queue_generation.wrapping_add(1);
         self.state.load.invalidate();
+        self.state.preload.invalidate();
         self.cancel_history_sync();
         self.stop_source(SourceEnd::Finish);
     }
@@ -139,6 +318,7 @@ impl Playback {
         self.state.waiting_for_recommendation = false;
         self.state.current_track = None;
         self.state.load.clear();
+        self.state.preload.invalidate();
         self.state.started = false;
         self.wake_playback_tick();
         self.state.location = None;
@@ -174,6 +354,7 @@ pub(super) struct PlaybackState {
     // 属于播放队列，不是当前页面表格中的行号。
     pub(super) current_track: Option<usize>,
     pub(super) load: PlaybackLoad,
+    pub(super) preload: TrackPreload,
     // 表示音源已装入播放器；暂停时仍为 true，用于区分暂停与尚未开始/已经停止。
     pub(super) started: bool,
     pub(super) location: Option<PlaybackLocation>,
@@ -200,6 +381,7 @@ impl PlaybackState {
             waiting_for_recommendation: false,
             current_track: None,
             load: PlaybackLoad::default(),
+            preload: TrackPreload::default(),
             started: false,
             location: None,
             active_quality: settings.playback_quality,
@@ -232,6 +414,7 @@ impl PlaybackState {
         self.queue = Some(queue);
         self.queue_play_pending = true;
         self.queue_version = self.queue_version.wrapping_add(1);
+        self.preload.invalidate();
         self.queue_generation
     }
 
@@ -299,8 +482,39 @@ impl PlaybackState {
             queue.set_shuffle(enabled, self.current_track);
             if queue.shuffle_order.is_some() != shuffled {
                 self.queue_version = self.queue_version.wrapping_add(1);
+                self.preload.invalidate();
             }
         }
+    }
+
+    pub(super) fn preload_target(
+        &self,
+        desired_quality: Quality,
+        automatic: bool,
+    ) -> Option<(Arc<Track>, PreloadKey)> {
+        let current_idx = self.current_track?;
+        let next_idx = self.next_track(automatic)?;
+        if next_idx == current_idx {
+            return None;
+        }
+        let queue = self.queue.as_ref()?;
+        let current = queue.tracks.get(current_idx)?;
+        let next = queue.tracks.get(next_idx)?;
+        if next.mid.is_empty() || next.mid == current.mid {
+            return None;
+        }
+        let key = PreloadKey {
+            track_mid: next.mid.clone(),
+            quality: desired_quality,
+        };
+        Some((Arc::clone(next), key))
+    }
+
+    pub(super) fn reconcile_preload(&mut self, desired_quality: Quality, now: Instant) {
+        let target = self
+            .preload_target(desired_quality, true)
+            .map(|(_, key)| key);
+        self.preload.reconcile(target.as_ref(), now);
     }
 
     pub(super) fn next_track(&self, automatic: bool) -> Option<usize> {
@@ -447,8 +661,89 @@ impl Playback {
 
     pub(super) fn shutdown(&mut self) {
         self.state.load.invalidate();
+        self.state.preload.invalidate();
         self.stop_source(SourceEnd::Finish);
         self.state.audio.take();
+    }
+
+    /// 在当前歌曲稳定播放时，静默预加载下一首歌的解密流、解码器与歌词。
+    pub(super) fn maybe_preload_next(&mut self, cx: &mut Context<Self>) {
+        if !self.state.is_advancing() {
+            return;
+        }
+        self.preload_next(true, false, cx);
+    }
+
+    /// 悬停「下一首」按钮等显式意图时，立即启动下一首歌的后台音频预加载。
+    pub(super) fn preload_next_now(&mut self, cx: &mut Context<Self>) {
+        if self.state.load.track.is_some() || self.state.current_track.is_none() {
+            return;
+        }
+        self.preload_next(false, true, cx);
+    }
+
+    fn preload_next(&mut self, automatic: bool, ignore_timing: bool, cx: &mut Context<Self>) {
+        let desired_quality = self.preferences.read(cx).settings.playback_quality;
+        let now = Instant::now();
+        let target = self.state.preload_target(desired_quality, automatic);
+        self.state
+            .preload
+            .reconcile(target.as_ref().map(|(_, key)| key), now);
+        let Some((next_track, key)) = target else {
+            return;
+        };
+        if (!ignore_timing && !should_trigger_preload(self.state.position, self.state.duration()))
+            || !self.state.preload.needs_start(&key, now)
+        {
+            return;
+        }
+        let (Some(credential), Some(audio_cache), Some(client)) = (
+            self.account.read(cx).credential.clone(),
+            self.audio_cache.clone(),
+            self.protocol_client.clone(),
+        ) else {
+            return;
+        };
+
+        // 同步静默预取下一首封面与歌词，切歌后即可秒出封面与逐字歌词。
+        if let Some(url) = &next_track.cover_url {
+            cx.fetch_asset::<crate::http::CachedImageFile>(url);
+        }
+        self.lyrics.update(cx, |lyrics, cx| {
+            lyrics.prefetch_track_lyrics(client.clone(), credential.clone(), next_track.clone(), cx);
+        });
+
+        let (generation, cancel) = self.state.preload.begin(key);
+        let task = RUNTIME.spawn(async move {
+            let (tx, mut rx) = mpsc::channel(4);
+            // 后台消费掉中间事件，避免 prepare_playback 在 send 时阻塞。
+            let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let result = prepare_playback(
+                &audio_cache,
+                &client,
+                &credential,
+                &next_track,
+                desired_quality,
+                Duration::ZERO,
+                Arc::default(),
+                &tx,
+                &cancel,
+            )
+            .await;
+            drop(tx);
+            let _ = drain.await;
+            result
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, _| {
+                this.state.preload.finish(generation, result, Instant::now());
+            });
+        })
+        .detach();
     }
 
     pub(super) fn start_playback(
@@ -557,23 +852,67 @@ impl Playback {
         let track_title = track.title.clone();
         let (sender, mut receiver) = mpsc::channel(1);
         let cancel = self.state.load.cancel.clone();
-        drop(RUNTIME.spawn(async move {
-            let result = prepare_playback(
-                &audio_cache,
-                &client,
-                &credential,
-                &track,
-                desired_quality,
-                resume_at,
-                reused_options,
-                &sender,
-                &cancel,
-            )
-            .await;
-            if !cancel.is_cancelled() {
-                let _ = sender.send(PlaybackLoadEvent::Finished(result)).await;
+        let preload_key = PreloadKey {
+            track_mid: track.mid.clone(),
+            quality: desired_quality,
+        };
+        let preload_claim = if resume_at.is_zero() {
+            self.state.preload.take_or_adopt(&preload_key, Instant::now())
+        } else {
+            if !same_track {
+                self.state.preload.invalidate();
             }
-        }));
+            PreloadClaim::Miss
+        };
+
+        match preload_claim {
+            PreloadClaim::Ready(prepared) => {
+                let _ = sender.try_send(PlaybackLoadEvent::Finished(Ok((
+                    prepared.playback,
+                    prepared.location,
+                    prepared.available_qualities,
+                ))));
+            }
+            PreloadClaim::Adopted {
+                rx,
+                cancel: preload_cancel,
+            } => {
+                drop(RUNTIME.spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            preload_cancel.cancel();
+                        }
+                        received = rx => {
+                            if !cancel.is_cancelled() {
+                                let result = received.unwrap_or_else(|_| {
+                                    Err(anyhow::anyhow!("下一首预加载任务意外中断"))
+                                });
+                                let _ = sender.send(PlaybackLoadEvent::Finished(result)).await;
+                            }
+                        }
+                    }
+                }));
+            }
+            PreloadClaim::Miss => {
+                drop(RUNTIME.spawn(async move {
+                    let result = prepare_playback(
+                        &audio_cache,
+                        &client,
+                        &credential,
+                        &track,
+                        desired_quality,
+                        resume_at,
+                        reused_options,
+                        &sender,
+                        &cancel,
+                    )
+                    .await;
+                    if !cancel.is_cancelled() {
+                        let _ = sender.send(PlaybackLoadEvent::Finished(result)).await;
+                    }
+                }));
+            }
+        }
 
         cx.spawn(async move |this, cx| {
             let mut presentation = Some(presentation);
@@ -948,6 +1287,7 @@ impl Playback {
                 cx.notify();
             });
             self.preferences.read(cx).save();
+            self.state.reconcile_preload(quality, Instant::now());
         }
         if self.state.active_quality == quality {
             cx.notify();
@@ -981,5 +1321,132 @@ mod tests {
         state.started = true;
         state.end_source(Duration::from_secs(10), SourceEnd::Finish);
         assert!(!state.started);
+    }
+
+    fn sample_track(mid: &str, duration_seconds: u64) -> Arc<Track> {
+        Arc::new(Track {
+            song_id: None,
+            singer_id: None,
+            song_type: 0,
+            mid: mid.to_owned(),
+            media_mid: None,
+            audio_traits: Vec::new(),
+            title: mid.to_owned(),
+            artists: String::new(),
+            artist_details: Vec::new(),
+            album: String::new(),
+            album_mid: String::new(),
+            cover_url: None,
+            duration_seconds,
+        })
+    }
+
+    #[test]
+    fn test_should_trigger_preload_thresholds() {
+        // 常规歌曲（3 分钟）：前 5 秒不触发，避免快速切歌刷接口；满 5 秒后触发。
+        let normal = Some(Duration::from_secs(180));
+        assert!(!should_trigger_preload(Duration::from_secs(0), normal));
+        assert!(!should_trigger_preload(Duration::from_secs(4), normal));
+        assert!(should_trigger_preload(Duration::from_secs(5), normal));
+
+        // 短曲（20 秒）：剩余 <= 25 秒，立即允许预加载。
+        let short = Some(Duration::from_secs(20));
+        assert!(should_trigger_preload(Duration::from_secs(0), short));
+
+        // 未知时长：满 5 秒后触发。
+        assert!(!should_trigger_preload(Duration::from_secs(3), None));
+        assert!(should_trigger_preload(Duration::from_secs(5), None));
+    }
+
+    #[test]
+    fn test_preload_target_respects_repeat_mode_and_dedups_same_track() {
+        let mut state = PlaybackState::new(None, &AppSettings::default());
+        state.replace_queue(PlaybackQueue {
+            playlist_id: UserPlaylistId::Liked,
+            tracks: vec![sample_track("a", 180), sample_track("b", 180)],
+            modified: false,
+            continuation: None,
+            shuffle_order: None,
+        });
+        state.current_track = Some(0);
+
+        let (next, key) = state
+            .preload_target(Quality::Lossless, true)
+            .expect("second track should be preloaded");
+        assert_eq!(next.mid, "b");
+        assert_eq!(key.quality, Quality::Lossless);
+
+        // 单曲循环下自动预加载跳过，但悬停下一首（automatic=false）仍会预加载下一首。
+        state.repeat_mode = RepeatMode::One;
+        assert!(state.preload_target(Quality::Lossless, true).is_none());
+        assert_eq!(
+            state
+                .preload_target(Quality::Lossless, false)
+                .expect("manual hover next")
+                .0
+                .mid,
+            "b"
+        );
+
+        // 队尾 + 列表循环回到第 0 首。
+        state.current_track = Some(1);
+        state.repeat_mode = RepeatMode::Off;
+        assert!(state.preload_target(Quality::Lossless, true).is_none());
+        state.repeat_mode = RepeatMode::All;
+        assert_eq!(
+            state
+                .preload_target(Quality::Lossless, true)
+                .expect("wraps to first")
+                .0
+                .mid,
+            "a"
+        );
+    }
+
+    #[test]
+    fn test_track_preload_in_flight_adopt_cancel_and_silent_failure() {
+        let now = Instant::now();
+        let key_b = PreloadKey {
+            track_mid: "b".into(),
+            quality: Quality::Lossless,
+        };
+        let key_c = PreloadKey {
+            track_mid: "c".into(),
+            quality: Quality::Lossless,
+        };
+
+        // 1. 进行中任务被 invalidate 或 reconcile 切目标时会立即取消 token。
+        let mut preload = TrackPreload::default();
+        assert!(preload.needs_start(&key_b, now));
+        let (gen1, cancel1) = preload.begin(key_b.clone());
+        assert!(!preload.needs_start(&key_b, now));
+        assert!(preload.needs_start(&key_c, now));
+        preload.reconcile(Some(&key_b), now);
+        assert!(!cancel1.is_cancelled());
+        preload.reconcile(Some(&key_c), now);
+        assert!(cancel1.is_cancelled());
+        // 过期 generation 的 finish 被忽略。
+        preload.finish(gen1, Err(anyhow::anyhow!("stale")), now);
+        assert!(preload.needs_start(&key_b, now));
+
+        // 2. 进行中任务被切歌接管（Adopted）后，finish 会直接通过 oneshot 交付结果。
+        let (gen2, cancel2) = preload.begin(key_b.clone());
+        let claim = preload.take_or_adopt(&key_b, now);
+        let (mut rx, adopted_cancel) = match claim {
+            PreloadClaim::Adopted { rx, cancel } => (rx, cancel),
+            _ => panic!("expected Adopted"),
+        };
+        assert!(!adopted_cancel.is_cancelled());
+        preload.finish(gen2, Err(anyhow::anyhow!("boom")), now);
+        let delivered = rx.try_recv().expect("adopter must receive finish result");
+        assert!(delivered.is_err());
+        assert!(!cancel2.is_cancelled());
+
+        // 3. 未被接管的失败静默记录为 Failed，避免 tick 重复重试；真正切歌时返回 Miss 走正常重试。
+        let (gen3, _) = preload.begin(key_b.clone());
+        preload.finish(gen3, Err(anyhow::anyhow!("network")), now);
+        assert!(!preload.needs_start(&key_b, now));
+        assert!(matches!(preload.take_or_adopt(&key_b, now), PreloadClaim::Miss));
+        assert!(preload.needs_start(&key_b, now));
     }
 }

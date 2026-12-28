@@ -219,6 +219,90 @@ impl LyricsCache {
         })
         .detach();
     }
+
+    /// 静默预取下一首歌的歌词（仅写入磁盘与内存 LRU 缓存，失败时不记录错误也不打断当前播放歌词）。
+    pub(super) fn prefetch_track_lyrics(
+        &mut self,
+        client: ProtocolClient,
+        credential: CredentialSession,
+        track: Arc<Track>,
+        cx: &mut Context<Self>,
+    ) {
+        let mid = &track.mid;
+        if mid.is_empty() {
+            return;
+        }
+        let now = unix_timestamp_secs();
+        if self
+            .adopted
+            .get(mid)
+            .is_some_and(|lyrics| lyrics.is_fresh(now))
+            || !self.loading.insert(mid.clone())
+        {
+            return;
+        }
+
+        let disk_cache = self.disk.clone();
+        let (sender, mut receiver) = mpsc::channel(2);
+        let mid = mid.clone();
+        drop(RUNTIME.spawn(async move {
+            if let Some(cache) = disk_cache.as_ref()
+                && let Ok(Some(cached)) = cache.load(&track.mid).await
+            {
+                let fresh = cached.is_fresh(unix_timestamp_secs(), LYRIC_CACHE_TTL);
+                let lyrics = MemoryLyrics {
+                    parsed: Arc::new(parse_lyrics(
+                        &cached.lyrics.lyric,
+                        cached.lyrics.trans_lyric.as_deref(),
+                        cached.lyrics.roma_lyric.as_deref(),
+                    )),
+                    fetched_at_secs: cached.fetched_at_secs,
+                };
+                if sender
+                    .send(LyricLoadEvent::Disk { lyrics, fresh })
+                    .await
+                    .is_err()
+                    || fresh
+                {
+                    return;
+                }
+            }
+
+            if let Ok(result) = client.lyrics(&credential, &track).await {
+                let fetched_at_secs = unix_timestamp_secs();
+                if let Some(cache) = disk_cache.as_ref() {
+                    let _ = cache.save(fetched_at_secs, &result).await;
+                }
+                let lyrics = MemoryLyrics {
+                    parsed: Arc::new(parse_lyrics(
+                        &result.lyric,
+                        result.trans_lyric.as_deref(),
+                        result.roma_lyric.as_deref(),
+                    )),
+                    fetched_at_secs,
+                };
+                let _ = sender.send(LyricLoadEvent::Network(Ok(lyrics))).await;
+            } else {
+                // 静默结束，不写入 errors，避免切歌前误污染错误缓存。
+                let _ = sender.send(LyricLoadEvent::Interrupted).await;
+            }
+        }));
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let event = receiver.recv().await.unwrap_or(LyricLoadEvent::Interrupted);
+                let finished = this.update(cx, |this, cx| {
+                    let finished = this.apply(&mid, event, false);
+                    cx.notify();
+                    finished
+                });
+                if finished.unwrap_or(true) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]

@@ -410,12 +410,16 @@ impl Playback {
                             this.state.queue_version = this.state.queue_version.wrapping_add(1);
                         }
                         this.persist_current_playback(cx);
+                        let quality = this.preferences.read(cx).settings.playback_quality;
+                        this.state.reconcile_preload(quality, Instant::now());
                         // 已播到队尾时，续播从第一首新加入的歌开始；去重后的空批次不能越界跳歌。
                         if this.state.waiting_for_recommendation {
                             this.state.waiting_for_recommendation = false;
                             if let Some(index) = first_added {
                                 this.start_playback(index, Duration::ZERO, None, true, cx);
                             }
+                        } else {
+                            this.maybe_preload_next(cx);
                         }
                     }
                     Err(error) => {
@@ -524,6 +528,9 @@ impl Playback {
                         cx.emit(PlaybackEvent::PlaylistLoaded(resource));
                     }
                     this.persist_current_playback(cx);
+                    let quality = this.preferences.read(cx).settings.playback_quality;
+                    this.state.reconcile_preload(quality, Instant::now());
+                    this.maybe_preload_next(cx);
                     #[cfg(target_os = "linux")]
                     this.sync_mpris(false, cx);
                     cx.notify();
