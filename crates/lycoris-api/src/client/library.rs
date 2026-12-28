@@ -524,53 +524,85 @@ impl ProtocolClient {
                     })
                 }
                 UserPlaylistId::Created { id } => {
+                    let safe_limit = limit.min(50);
                     let path = if offset == 0 {
-                        format!("/v1/me/library/playlists/{id}/tracks?limit={limit}")
+                        format!("/v1/me/library/playlists/{id}/tracks?limit={safe_limit}")
                     } else {
-                        format!("/v1/me/library/playlists/{id}/tracks?limit={limit}&offset={offset}")
+                        format!(
+                            "/v1/me/library/playlists/{id}/tracks?limit={safe_limit}&offset={offset}"
+                        )
                     };
-                    let json = client.catalog_get_json_blocking(&credential, &path)?;
-                    let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
-                    if total > 0 {
-                        resolved_playlist.track_count = total;
+                    let (tracks, total, has_more, next_offset) =
+                        match client.catalog_get_json_blocking(&credential, &path) {
+                            Ok(json) => parse_track_page(&json, offset),
+                            Err(primary_err) if offset == 0 => {
+                                let meta = client
+                                    .catalog_get_json_blocking(
+                                        &credential,
+                                        &format!("/v1/me/library/playlists/{id}?include=tracks"),
+                                    )
+                                    .map_err(|_| primary_err)?;
+                                parse_embedded_playlist_tracks(&meta, &mut resolved_playlist)
+                                    .unwrap_or_else(|| (Vec::new(), 0, false, 0))
+                            }
+                            Err(err) => return Err(err),
+                        };
+                    let resolved_total = total.max(tracks.len() as u64);
+                    if resolved_total > 0 {
+                        resolved_playlist.track_count = resolved_total;
                     }
                     Ok(PlaylistPage {
                         playlist: resolved_playlist,
                         tracks,
-                        total,
+                        total: resolved_total,
                         has_more,
                         next_offset,
                     })
                 }
                 UserPlaylistId::Favorite { id } | UserPlaylistId::Recommended { id } => {
                     let is_library = id.starts_with("p.");
-                    let path = match (is_library, offset == 0) {
-                        (true, true) => {
-                            format!("/v1/me/library/playlists/{id}/tracks?limit={limit}")
-                        }
-                        (true, false) => {
-                            format!("/v1/me/library/playlists/{id}/tracks?limit={limit}&offset={offset}")
-                        }
-                        (false, true) => {
+                    let (tracks, total, has_more, next_offset) = if is_library {
+                        let safe_limit = limit.min(50);
+                        let path = if offset == 0 {
+                            format!("/v1/me/library/playlists/{id}/tracks?limit={safe_limit}")
+                        } else {
                             format!(
-                                "/v1/catalog/{sf}/playlists/{id}/tracks?limit={limit}&include=artists,albums"
+                                "/v1/me/library/playlists/{id}/tracks?limit={safe_limit}&offset={offset}"
                             )
+                        };
+                        match client.catalog_get_json_blocking(&credential, &path) {
+                            Ok(json) => parse_track_page(&json, offset),
+                            Err(primary_err) if offset == 0 => {
+                                let meta = client
+                                    .catalog_get_json_blocking(
+                                        &credential,
+                                        &format!("/v1/me/library/playlists/{id}?include=tracks"),
+                                    )
+                                    .map_err(|_| primary_err)?;
+                                parse_embedded_playlist_tracks(&meta, &mut resolved_playlist)
+                                    .unwrap_or_else(|| (Vec::new(), 0, false, 0))
+                            }
+                            Err(err) => return Err(err),
                         }
-                        (false, false) => {
-                            format!(
-                                "/v1/catalog/{sf}/playlists/{id}/tracks?limit={limit}&offset={offset}&include=artists,albums"
-                            )
-                        }
+                    } else {
+                        fetch_catalog_playlist_page(
+                            &client,
+                            &credential,
+                            &sf,
+                            id,
+                            offset,
+                            limit,
+                            &mut resolved_playlist,
+                        )?
                     };
-                    let json = client.catalog_get_json_blocking(&credential, &path)?;
-                    let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
-                    if total > 0 {
-                        resolved_playlist.track_count = total;
+                    let resolved_total = total.max(tracks.len() as u64);
+                    if resolved_total > 0 {
+                        resolved_playlist.track_count = resolved_total;
                     }
                     Ok(PlaylistPage {
                         playlist: resolved_playlist,
                         tracks,
-                        total,
+                        total: resolved_total,
                         has_more,
                         next_offset,
                     })
@@ -779,27 +811,43 @@ impl ProtocolClient {
                     })
                 }
                 UserPlaylistId::Chart { id, .. } => {
-                    let json = if id.starts_with("pl.") {
-                        client.catalog_get_json_blocking(
+                    if id.starts_with("pl.") {
+                        let (tracks, total, has_more, next_offset) = fetch_catalog_playlist_page(
+                            &client,
                             &credential,
-                            &format!(
-                                "/v1/catalog/{sf}/playlists/{id}/tracks?limit={limit}&offset={offset}&include=artists,albums"
-                            ),
-                        )?
-                    } else {
-                        let raw = client.catalog_get_json_blocking(
-                            &credential,
-                            &format!(
-                                "/v1/catalog/{sf}/charts?types=songs&chart={id}&limit={limit}&offset={offset}"
-                            ),
+                            &sf,
+                            id,
+                            offset,
+                            limit,
+                            &mut resolved_playlist,
                         )?;
-                        raw.get("results")
-                            .and_then(|r| r.get("songs"))
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.first())
-                            .cloned()
-                            .unwrap_or(Value::Null)
+                        let resolved_total = total.max(tracks.len() as u64);
+                        if resolved_total > 0 {
+                            resolved_playlist.track_count = resolved_total;
+                        }
+                        return Ok(PlaylistPage {
+                            playlist: resolved_playlist,
+                            tracks,
+                            total: resolved_total,
+                            has_more,
+                            next_offset,
+                        });
+                    }
+                    let chart_path = if offset == 0 {
+                        format!("/v1/catalog/{sf}/charts?types=songs&chart={id}&limit={limit}")
+                    } else {
+                        format!(
+                            "/v1/catalog/{sf}/charts?types=songs&chart={id}&limit={limit}&offset={offset}"
+                        )
                     };
+                    let raw = client.catalog_get_json_blocking(&credential, &chart_path)?;
+                    let json = raw
+                        .get("results")
+                        .and_then(|r| r.get("songs"))
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
                     Ok(PlaylistPage {
                         playlist: resolved_playlist,
@@ -880,6 +928,90 @@ impl ProtocolClient {
         })
         .await
         .context("更新 Apple Music 歌曲喜欢状态任务异常退出")?
+    }
+}
+
+fn parse_embedded_playlist_tracks(
+    meta: &Value,
+    resolved_playlist: &mut UserPlaylist,
+) -> Option<(Vec<Track>, u64, bool, u64)> {
+    let entry = meta.get("data")?.as_array()?.first()?;
+    if let Some(attrs) = entry.get("attributes") {
+        if let Some(name) = attrs
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            resolved_playlist.title = name.to_owned();
+        }
+        if let Some(curator) = attrs
+            .get("curatorName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            resolved_playlist.owner = curator.to_owned();
+        }
+        if let Some(desc) = attrs
+            .get("description")
+            .and_then(|d| d.get("standard").or_else(|| d.get("short")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            resolved_playlist.description = desc.to_owned();
+        }
+        if let Some(cover) = extract_artwork_url(attrs, 600) {
+            resolved_playlist.cover_url = Some(cover);
+        }
+    }
+    let tracks_rel = entry.get("relationships")?.get("tracks")?;
+    let parsed = parse_track_page(tracks_rel, 0);
+    (!parsed.0.is_empty()).then_some(parsed)
+}
+
+/// 加载目录歌单与个性化混音歌单（`pl.pm-*` / `pl.rp-*` / `pl.*`）：
+/// - 首页优先请求 `/v1/catalog/{sf}/playlists/{id}`（不附加易触发 Apple 500 的 `include=artists,albums`），
+///   直接读取内嵌 `relationships.tracks`（1 次请求即拿到个人混音全部曲目）；
+/// - 翻页或未内嵌曲目时请求 `/tracks?limit={<=50}`（不带 `include=artists,albums`，失败时降级到 `limit=25`）。
+fn fetch_catalog_playlist_page(
+    client: &ProtocolClient,
+    credential: &CredentialSession,
+    sf: &str,
+    id: &str,
+    offset: u64,
+    limit: u64,
+    resolved_playlist: &mut UserPlaylist,
+) -> Result<(Vec<Track>, u64, bool, u64)> {
+    if offset == 0
+        && let Ok(meta) = client
+            .catalog_get_json_blocking(credential, &format!("/v1/catalog/{sf}/playlists/{id}"))
+        && let Some(embedded) = parse_embedded_playlist_tracks(&meta, resolved_playlist)
+    {
+        return Ok(embedded);
+    }
+
+    let safe_limit = limit.min(50);
+    let primary_path = if offset == 0 {
+        format!("/v1/catalog/{sf}/playlists/{id}/tracks?limit={safe_limit}")
+    } else {
+        format!("/v1/catalog/{sf}/playlists/{id}/tracks?limit={safe_limit}&offset={offset}")
+    };
+    match client.catalog_get_json_blocking(credential, &primary_path) {
+        Ok(json) => Ok(parse_track_page(&json, offset)),
+        Err(primary_err) if safe_limit > 25 => {
+            let fallback_path = if offset == 0 {
+                format!("/v1/catalog/{sf}/playlists/{id}/tracks?limit=25")
+            } else {
+                format!("/v1/catalog/{sf}/playlists/{id}/tracks?limit=25&offset={offset}")
+            };
+            match client.catalog_get_json_blocking(credential, &fallback_path) {
+                Ok(json) => Ok(parse_track_page(&json, offset)),
+                Err(_) => Err(primary_err),
+            }
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1399,5 +1531,59 @@ mod tests {
         assert_eq!(feed.shelves.len(), 1);
         assert_eq!(feed.shelves[0].title, "因为你听过 霜月はるか");
         assert_eq!(feed.shelves[0].items[0].tagline.as_deref(), Some("2024"));
+    }
+
+    #[test]
+    fn parse_embedded_personal_mix_playlist_extracts_tracks_and_metadata() {
+        let meta = json!({
+            "data": [{
+                "id": "pl.pm-abc123",
+                "type": "playlists",
+                "attributes": {
+                    "name": "ゲットアップ！",
+                    "curatorName": "inahaさんのApple Music",
+                    "description": { "standard": "平日の朝も土曜の夜も。" },
+                    "artwork": { "url": "https://example.com/mix/{w}x{h}.jpg" }
+                },
+                "relationships": {
+                    "tracks": {
+                        "data": [{
+                            "id": "1440868899",
+                            "type": "songs",
+                            "attributes": {
+                                "name": "星が瞬くこんな夜に",
+                                "artistName": "supercell",
+                                "albumName": "Today Is A Beautiful Day",
+                                "durationInMillis": 269000
+                            }
+                        }]
+                    }
+                }
+            }]
+        });
+        let mut pl = UserPlaylist {
+            id: UserPlaylistId::Recommended {
+                id: "pl.pm-abc123".into(),
+            },
+            title: "old".into(),
+            cover_url: None,
+            description: String::new(),
+            owner: String::new(),
+            owner_avatar_url: None,
+            track_count: 0,
+        };
+        let (tracks, total, has_more, next_offset) =
+            parse_embedded_playlist_tracks(&meta, &mut pl).expect("embedded tracks");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "星が瞬くこんな夜に");
+        assert_eq!(total, 1);
+        assert!(!has_more);
+        assert_eq!(next_offset, 1);
+        assert_eq!(pl.title, "ゲットアップ！");
+        assert_eq!(pl.owner, "inahaさんのApple Music");
+        assert_eq!(
+            pl.cover_url.as_deref(),
+            Some("https://example.com/mix/600x600.jpg")
+        );
     }
 }
