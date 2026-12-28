@@ -419,13 +419,29 @@ fn refresh_anisette_with(
         AnisetteSource::Static { .. } => Err(AuthError::Protocol(
             "static anisette cannot refresh the OTP required by 2FA".into(),
         )),
-        AnisetteSource::Url(_) | AnisetteSource::Adi(_) => {
+        AnisetteSource::Adi(_) => {
             let refreshed = fetch().ok_or_else(|| {
                 AuthError::Protocol("could not refresh anisette OTP for 2FA".into())
             })?;
             match current {
                 Some(current) => validate_anisette_refresh(current, refreshed).map(Some),
                 None => Ok(Some(refreshed)),
+            }
+        }
+        AnisetteSource::Url(_) => {
+            // 负载均衡的远端 Anisette 池（例如 SideStore New）每次 `GET /` 可能路由到不同后端，
+            // 返回不同的 `X-Apple-I-MD-M` / `X-Mme-Device-Id`。若仍是同一台机器则采纳新 OTP；
+            // 若后端切换了机器身份（或刷新临时失败），保留本次登录初始绑定的机器身份与 OTP，
+            // 避免 2FA 阶段因机器身份变化被直接中断。
+            match (current, fetch()) {
+                (Some(current), Some(refreshed)) if same_machine(current, &refreshed) => {
+                    Ok(Some(refreshed))
+                }
+                (Some(current), _) => Ok(Some(current.clone())),
+                (None, Some(refreshed)) => Ok(Some(refreshed)),
+                (None, None) => Err(AuthError::Protocol(
+                    "could not refresh anisette OTP for 2FA".into(),
+                )),
             }
         }
     }
@@ -1677,7 +1693,7 @@ mod tests {
     }
 
     #[test]
-    fn online_otp_refresh_accepts_only_the_same_machine() {
+    fn online_otp_refresh_updates_same_machine_and_preserves_identity_on_pool_rotation() {
         let original = refresh_fixture("otp-old", "machine-stable", "device-stable");
         let source = AnisetteSource::Url("https://anisette.invalid".into());
         let same = refresh_anisette_with(&source, Some(&original), || {
@@ -1686,14 +1702,21 @@ mod tests {
                 "machine-stable",
                 "device-stable",
             ))
-        });
-        assert!(same.is_ok());
-        assert!(matches!(
-            refresh_anisette_with(&source, Some(&original), || {
-                Some(refresh_fixture("otp-new", "machine-other", "device-other"))
-            }),
-            Err(AuthError::Protocol(_))
-        ));
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(same.md, "otp-new");
+        assert_eq!(same.md_m, original.md_m);
+
+        // 负载均衡池（如 SideStore New）返回另一台后端机器时，保持初始机器身份与 OTP，不中断 2FA。
+        let rotated = refresh_anisette_with(&source, Some(&original), || {
+            Some(refresh_fixture("otp-new", "machine-other", "device-other"))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(rotated.md, original.md);
+        assert_eq!(rotated.md_m, original.md_m);
+        assert_eq!(rotated.identity(), original.identity());
     }
 
     #[test]

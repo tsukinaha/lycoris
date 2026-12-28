@@ -213,9 +213,9 @@ impl Account {
                     this.submit_apple_id_login(cx);
                 }
             }),
-            cx.subscribe_in(&inputs.two_fa_code, window, |this, _, event, _, cx| {
+            cx.subscribe_in(&inputs.two_fa_code, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_two_fa(cx);
+                    this.submit_two_fa(window, cx);
                 }
             }),
             cx.subscribe_in(
@@ -446,7 +446,7 @@ impl Account {
         .detach();
     }
 
-    fn submit_two_fa(&mut self, cx: &mut Context<Self>) {
+    fn submit_two_fa(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(inputs) = &self.inputs else {
             return;
         };
@@ -457,6 +457,9 @@ impl Account {
             return;
         }
         if let Some(channel) = &self.prompt_channel {
+            inputs
+                .two_fa_code
+                .update(cx, |input, cx| input.set_value("", window, cx));
             self.login_step = LoginStep::Credentials;
             self.message = "正在验证双重认证代码并签发 Apple Music 令牌…".to_owned();
             channel.submit_two_fa(code);
@@ -985,9 +988,10 @@ impl LyruneView {
                                     .primary()
                                     .flex_1()
                                     .h(px(40.))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.account
-                                            .update(cx, |account, cx| account.submit_two_fa(cx));
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.account.update(cx, |account, cx| {
+                                            account.submit_two_fa(window, cx)
+                                        });
                                     })),
                             )
                             .child(
