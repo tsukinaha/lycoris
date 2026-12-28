@@ -46,29 +46,51 @@ impl PreparedPlayback {
     }
 
     fn new(stream: PreparedStream, resume_at: Duration) -> Result<Self> {
+        let seekable = stream.content_length.is_some();
         let builder = Decoder::builder()
             .with_data(BufReader::new(stream.source))
             .with_hint(stream.format_hint)
-            .with_seekable(true);
+            .with_seekable(seekable);
         let mut decoder = match stream.content_length {
-            Some(content_length) => builder
-                .with_byte_len(content_length)
-                .with_seekable(true)
-                .build(),
+            Some(content_length) => builder.with_byte_len(content_length).build(),
             None => builder.build(),
         }
         .context("无法解码歌曲音频流")?;
 
+        let mut position_offset = Duration::ZERO;
         if !resume_at.is_zero() {
-            decoder
-                .try_seek(resume_at)
-                .context("无法跳转到目标播放位置")?;
+            if seekable {
+                decoder
+                    .try_seek(resume_at)
+                    .context("无法跳转到目标播放位置")?;
+                position_offset = resume_at;
+            } else if decoder.try_seek(resume_at).is_ok() {
+                position_offset = resume_at;
+            } else {
+                // 流式 fMP4 在尚未完整落盘前不可按字节 seek，按采样数前跳至目标位置。
+                let target_samples = (resume_at.as_secs_f64()
+                    * f64::from(decoder.sample_rate().get())
+                    * f64::from(decoder.channels().get()))
+                    as usize;
+                let mut skipped = 0usize;
+                for _ in 0..target_samples {
+                    if decoder.next().is_none() {
+                        break;
+                    }
+                    skipped += 1;
+                }
+                let rate = f64::from(decoder.sample_rate().get())
+                    * f64::from(decoder.channels().get());
+                if rate > 0.0 {
+                    position_offset = Duration::from_secs_f64(skipped as f64 / rate);
+                }
+            }
         }
 
         Ok(Self {
             decoder,
             cancellation: stream.cancellation,
-            position_offset: resume_at,
+            position_offset,
         })
     }
 }
@@ -314,5 +336,22 @@ mod tests {
             Duration::from_millis(15)
         );
         assert_eq!(origin, None);
+    }
+
+    #[test]
+    fn non_seekable_m4a_without_byte_len_does_not_panic_in_symphonia_init() {
+        // 最小 ftyp 盒子：若错误开启 with_seekable(true) 且未提供 byte_len，
+        // symphonia IsoMp4Reader::try_new 会返回 SeekError::Unseekable，
+        // 触发 rodio 0.23.0 unreachable! panic；关闭 seekable 后应优雅返回解码错误。
+        let ftyp: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0x00, 0x00,
+            0x02, 0x00, b'i', b's', b'o', b'm', b'm', b'p', b'4', b'1',
+        ];
+        let result = Decoder::builder()
+            .with_data(std::io::Cursor::new(ftyp))
+            .with_hint("m4a")
+            .with_seekable(false)
+            .build();
+        assert!(result.is_err());
     }
 }
