@@ -726,12 +726,7 @@ impl LyruneView {
             browser.library_loading = false;
             browser.main_content = MainContent::Home;
             browser.navigation_history.clear();
-            browser.home.playlists.clear();
-            browser.home.scroll_handle.set_offset(Default::default());
-            browser.home.loading = false;
-            browser.home.loaded = false;
-            browser.home.error = None;
-            browser.home.recommendation_loading = None;
+            browser.home.clear();
             browser.search.resource = None;
             browser.artist.selected = None;
             browser.artist.resource = None;

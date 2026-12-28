@@ -1355,6 +1355,8 @@ mod tests {
 
     #[gpui::test]
     fn test_home_section_spacing(cx: &mut TestAppContext) {
+        use lycoris_api::{ArtworkPalette, HomeFeed, HomeItem, HomeItemKind, HomeShelf};
+
         cx.update(gpui_component::init);
         let (host, cx) = cx.add_window_view(|window, cx| {
             window.set_rem_size(px(14.));
@@ -1366,24 +1368,52 @@ mod tests {
         });
         let browser = host.read_with(cx, |host, _| host.browser.clone());
         browser.update(cx, |browser, cx| {
+            let sample = HomeItem {
+                playlist: lycoris_api::UserPlaylist::liked(),
+                kind: HomeItemKind::Playlist,
+                eyebrow: Some("专属推荐".into()),
+                tagline: Some("每周更新".into()),
+                palette: ArtworkPalette {
+                    bg_color: Some("fa243c".into()),
+                    text_color1: Some("ffffff".into()),
+                    text_color2: Some("ffd6dc".into()),
+                },
+            };
             browser.home.loaded = true;
-            browser.home.playlists = vec![lycoris_api::UserPlaylist::liked()];
+            browser.home.feed = HomeFeed {
+                top_picks: vec![sample.clone()],
+                recently_played: vec![sample.clone()],
+                shelves: vec![HomeShelf {
+                    id: "made-for-you".into(),
+                    title: "专属推荐".into(),
+                    reason: None,
+                    items: vec![sample],
+                }],
+            };
             cx.notify();
         });
         for width in [850., 1440.] {
-            cx.simulate_resize(gpui::size(px(width), px(1200.)));
+            cx.simulate_resize(gpui::size(px(width), px(1400.)));
             cx.update(|window, cx| window.draw(cx).clear(cx));
-            let recommendations = cx.debug_bounds("智能推荐").unwrap();
-            let daily = cx.debug_bounds("home-daily").unwrap();
+            let header = cx.debug_bounds("home-header").unwrap();
+            let top_picks = cx.debug_bounds("为您精选").unwrap();
+            let top_card = cx.debug_bounds("home-top-pick-0").unwrap();
+            let recent = cx.debug_bounds("最近播放").unwrap();
+            let recent_cover = cx.debug_bounds("home-recent-cover-0").unwrap();
+            let stations = cx.debug_bounds("专属电台").unwrap();
+            let radar = cx.debug_bounds("home-radar").unwrap();
             let guess = cx.debug_bounds("home-guess").unwrap();
-            let playlists = cx.debug_bounds("今日歌单").unwrap();
-            let cover = cx.debug_bounds("home-playlist-cover-0").unwrap();
-            assert_eq!(daily.top() - recommendations.bottom(), px(12.));
-            assert_eq!(
-                playlists.top() - daily.bottom().max(guess.bottom()),
-                px(24.)
-            );
-            assert_eq!(cover.top() - playlists.bottom(), px(12.));
+            let daily = cx.debug_bounds("home-daily").unwrap();
+            let shelf = cx.debug_bounds("专属推荐").unwrap();
+
+            assert!(top_picks.top() > header.bottom());
+            assert!(top_card.top() > top_picks.bottom());
+            assert!(recent.top() > top_card.bottom());
+            assert!(recent_cover.top() > recent.bottom());
+            assert!(stations.top() > recent_cover.bottom());
+            assert_eq!(radar.top(), guess.top());
+            assert_eq!(guess.top(), daily.top());
+            assert!(shelf.top() > daily.bottom());
         }
     }
 

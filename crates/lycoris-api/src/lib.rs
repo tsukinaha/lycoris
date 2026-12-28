@@ -17,9 +17,9 @@ pub use account::{
 };
 pub use client::ProtocolClient;
 pub use models::{
-    Chart, ChartGroup, ChartHistory, ChartPreviewTrack, DecryptKind, LyricResult, PlaybackOption,
-    PlaylistPage, Quality, RadarTrackPage, RecommendationKind, SearchAlbum, SearchArtist,
-    SearchPage, SearchResults, Track, UrlKind, UserPlaylist, UserPlaylistId, UserProfile,
-    artwork_url, parse_apple_url,
+    ArtworkPalette, Chart, ChartGroup, ChartHistory, ChartPreviewTrack, DecryptKind, HomeFeed,
+    HomeItem, HomeItemKind, HomeShelf, LyricResult, PlaybackOption, PlaylistPage, Quality,
+    RadarTrackPage, RecommendationKind, SearchAlbum, SearchArtist, SearchPage, SearchResults,
+    Track, UrlKind, UserPlaylist, UserPlaylistId, UserProfile, artwork_url, parse_apple_url,
 };
 pub use playback::{TrackKeys, fetch_track_keys};

@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use crate::account::CredentialSession;
 use crate::client::{ProtocolClient, extract_artwork_url, parse_track_item};
 use crate::models::{
-    PlaylistPage, RadarTrackPage, SearchArtist, SearchPage, Track, UserPlaylist, UserPlaylistId,
-    UserProfile,
+    ArtworkPalette, HomeFeed, HomeItem, HomeItemKind, HomeShelf, PlaylistPage, RadarTrackPage,
+    SearchArtist, SearchPage, Track, UserPlaylist, UserPlaylistId, UserProfile,
 };
 
 impl ProtocolClient {
@@ -256,6 +256,51 @@ impl ProtocolClient {
         })
         .await
         .context("更新 Apple Music 歌单收藏状态任务异常退出")?
+    }
+
+    /// 拉取完整 Apple Music 主页结构：
+    /// 1. `/v1/me/recommendations`：保留原生分组标题、推荐理由与封面调色板；
+    /// 2. `/v1/me/recent/played`（为空时回退 `/v1/me/history/heavy-rotation`）：填充「最近播放」书架；
+    /// 3. 推荐为空时回退商店区官方歌单榜与热门专辑榜，确保主页始终完整可用。
+    pub async fn home_feed(&self, credential: &CredentialSession) -> Result<HomeFeed> {
+        let client = self.clone();
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || {
+            let recommendations = client
+                .catalog_get_json_blocking(&credential, "/v1/me/recommendations?limit=16")
+                .ok();
+            let recent_played = client
+                .catalog_get_json_blocking(&credential, "/v1/me/recent/played?limit=15")
+                .ok()
+                .filter(|json| {
+                    json.get("data")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty())
+                })
+                .or_else(|| {
+                    client
+                        .catalog_get_json_blocking(
+                            &credential,
+                            "/v1/me/history/heavy-rotation?limit=15",
+                        )
+                        .ok()
+                });
+
+            let mut feed = build_home_feed(recommendations.as_ref(), recent_played.as_ref());
+
+            if feed.top_picks.is_empty() && feed.shelves.is_empty() {
+                let sf = client.storefront_blocking(&credential)?;
+                let charts = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/charts?types=playlists,albums&limit=20"),
+                )?;
+                populate_home_feed_from_charts(&mut feed, &charts);
+            }
+
+            Ok(feed)
+        })
+        .await
+        .context("加载 Apple Music 主页数据任务异常退出")?
     }
 
     pub async fn recommended_playlists(
@@ -984,4 +1029,390 @@ fn parse_library_artist(item: &Value) -> Option<SearchArtist> {
         name,
         cover_url,
     })
+}
+
+fn extract_artwork_palette(attrs: &Value) -> ArtworkPalette {
+    let Some(artwork) = attrs.get("artwork") else {
+        return ArtworkPalette::default();
+    };
+    let clean_hex = |key: &str| {
+        artwork
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(|s| s.trim_start_matches('#'))
+            .filter(|s| s.len() == 6 && s.chars().all(|c| c.is_ascii_hexdigit()))
+            .map(str::to_owned)
+    };
+    ArtworkPalette {
+        bg_color: clean_hex("bgColor"),
+        text_color1: clean_hex("textColor1"),
+        text_color2: clean_hex("textColor2"),
+    }
+}
+
+fn parse_home_item(entry: &Value, default_eyebrow: Option<&str>) -> Option<HomeItem> {
+    let item_type = entry.get("type").and_then(Value::as_str)?;
+    let attrs = entry.get("attributes")?;
+    let palette = extract_artwork_palette(attrs);
+    match item_type {
+        "playlists" => {
+            let mut playlist = parse_catalog_playlist(entry, true)?;
+            if let Some(hd) = extract_artwork_url(attrs, 600) {
+                playlist.cover_url = Some(hd);
+            }
+            let tagline = attrs
+                .get("description")
+                .and_then(|d| d.get("short").or_else(|| d.get("standard")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Some(HomeItem {
+                playlist,
+                kind: HomeItemKind::Playlist,
+                eyebrow: default_eyebrow
+                    .map(str::to_owned)
+                    .or_else(|| Some("精选歌单".to_owned())),
+                tagline,
+                palette,
+            })
+        }
+        "library-playlists" => {
+            let mut playlist = parse_library_playlist(entry)?;
+            if let Some(hd) = extract_artwork_url(attrs, 600) {
+                playlist.cover_url = Some(hd);
+            }
+            let tagline = (!playlist.description.is_empty()).then(|| playlist.description.clone());
+            Some(HomeItem {
+                playlist,
+                kind: HomeItemKind::Playlist,
+                eyebrow: default_eyebrow
+                    .map(str::to_owned)
+                    .or_else(|| Some("资料库歌单".to_owned())),
+                tagline,
+                palette,
+            })
+        }
+        "albums" => {
+            let mut playlist = parse_catalog_album_as_playlist(entry)?;
+            if let Some(hd) = extract_artwork_url(attrs, 600) {
+                playlist.cover_url = Some(hd);
+            }
+            let release_year = attrs
+                .get("releaseDate")
+                .and_then(Value::as_str)
+                .and_then(|d| d.get(..4))
+                .map(str::to_owned);
+            let tagline = attrs
+                .get("editorialNotes")
+                .and_then(|n| n.get("short").or_else(|| n.get("standard")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(release_year);
+            Some(HomeItem {
+                playlist,
+                kind: HomeItemKind::Album,
+                eyebrow: default_eyebrow
+                    .map(str::to_owned)
+                    .or_else(|| Some("专辑".to_owned())),
+                tagline,
+                palette,
+            })
+        }
+        "library-albums" => {
+            let mut playlist = parse_library_album(entry)?;
+            if let Some(hd) = extract_artwork_url(attrs, 600) {
+                playlist.cover_url = Some(hd);
+            }
+            let tagline = (playlist.track_count > 0)
+                .then(|| format!("{} 首歌曲", playlist.track_count));
+            Some(HomeItem {
+                playlist,
+                kind: HomeItemKind::Album,
+                eyebrow: default_eyebrow
+                    .map(str::to_owned)
+                    .or_else(|| Some("资料库专辑".to_owned())),
+                tagline,
+                palette,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_top_picks_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("top picks")
+        || lower.contains("for you")
+        || title.contains("为您精选")
+        || title.contains("为你精选")
+        || title.contains("精选推荐")
+        || title.contains("おすすめ")
+}
+
+fn build_home_feed(recommendations: Option<&Value>, recent_played: Option<&Value>) -> HomeFeed {
+    let mut shelves = Vec::new();
+    if let Some(groups) = recommendations
+        .and_then(|json| json.get("data"))
+        .and_then(Value::as_array)
+    {
+        for (idx, group) in groups.iter().enumerate() {
+            let attrs = group.get("attributes").unwrap_or(&Value::Null);
+            let title = attrs
+                .get("title")
+                .and_then(|t| t.get("stringForDisplay"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("为您推荐")
+                .to_owned();
+            let reason = attrs
+                .get("reason")
+                .and_then(|r| r.get("stringForDisplay"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let group_id = group
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("rec-{idx}"));
+
+            let Some(contents) = group
+                .get("relationships")
+                .and_then(|r| r.get("contents"))
+                .and_then(|c| c.get("data"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+
+            let mut items = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for entry in contents {
+                if let Some(item) = parse_home_item(entry, reason.as_deref())
+                    && seen.insert(item.playlist.id.clone())
+                {
+                    items.push(item);
+                }
+            }
+            if !items.is_empty() {
+                shelves.push(HomeShelf {
+                    id: group_id,
+                    title,
+                    reason,
+                    items,
+                });
+            }
+        }
+    }
+
+    // 提炼顶部「为您精选」(Top Picks for You)：
+    // 若第一组本身就是 Apple 的 Top Picks / 为您精选且后面还有其它书架，直接提升为 Top Picks；
+    // 否则从各推荐书架头部汇总精选条目，保留原推荐书架标题作为眉标。
+    let mut top_picks = Vec::new();
+    if shelves.len() >= 2 && is_top_picks_title(&shelves[0].title) {
+        let first = shelves.remove(0);
+        for mut item in first.items.into_iter().take(10) {
+            if item.eyebrow.is_none() {
+                item.eyebrow = Some(match item.kind {
+                    HomeItemKind::Album => "精选专辑".to_owned(),
+                    HomeItemKind::Playlist => "精选歌单".to_owned(),
+                    HomeItemKind::Station => "精选电台".to_owned(),
+                });
+            }
+            top_picks.push(item);
+        }
+    } else if !shelves.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for shelf in &shelves {
+            for item in shelf.items.iter().take(2) {
+                if seen.insert(item.playlist.id.clone()) {
+                    let mut picked = item.clone();
+                    picked.eyebrow = Some(shelf.title.clone());
+                    top_picks.push(picked);
+                    if top_picks.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+            if top_picks.len() >= 8 {
+                break;
+            }
+        }
+    }
+
+    let mut recently_played = Vec::new();
+    if let Some(entries) = recent_played
+        .and_then(|json| json.get("data"))
+        .and_then(Value::as_array)
+    {
+        let mut seen = std::collections::HashSet::new();
+        for entry in entries {
+            if let Some(item) = parse_home_item(entry, None)
+                && seen.insert(item.playlist.id.clone())
+            {
+                recently_played.push(item);
+            }
+        }
+    }
+
+    HomeFeed {
+        top_picks,
+        recently_played,
+        shelves,
+    }
+}
+
+fn populate_home_feed_from_charts(feed: &mut HomeFeed, charts: &Value) {
+    let results = charts.get("results").unwrap_or(&Value::Null);
+    let mut playlist_items = Vec::new();
+    if let Some(pl_charts) = results.get("playlists").and_then(Value::as_array) {
+        let mut seen = std::collections::HashSet::new();
+        for chart in pl_charts {
+            if let Some(data) = chart.get("data").and_then(Value::as_array) {
+                for entry in data {
+                    if let Some(item) = parse_home_item(entry, Some("热门歌单"))
+                        && seen.insert(item.playlist.id.clone())
+                    {
+                        playlist_items.push(item);
+                    }
+                }
+            }
+        }
+    }
+    let mut album_items = Vec::new();
+    if let Some(al_charts) = results.get("albums").and_then(Value::as_array) {
+        let mut seen = std::collections::HashSet::new();
+        for chart in al_charts {
+            if let Some(data) = chart.get("data").and_then(Value::as_array) {
+                for entry in data {
+                    if let Some(item) = parse_home_item(entry, Some("热门专辑"))
+                        && seen.insert(item.playlist.id.clone())
+                    {
+                        album_items.push(item);
+                    }
+                }
+            }
+        }
+    }
+
+    if feed.top_picks.is_empty() {
+        for item in playlist_items.iter().take(4).chain(album_items.iter().take(4)) {
+            feed.top_picks.push(item.clone());
+        }
+    }
+    if !playlist_items.is_empty() {
+        feed.shelves.push(HomeShelf {
+            id: "charts-playlists".to_owned(),
+            title: "精选歌单".to_owned(),
+            reason: None,
+            items: playlist_items,
+        });
+    }
+    if !album_items.is_empty() {
+        feed.shelves.push(HomeShelf {
+            id: "charts-albums".to_owned(),
+            title: "热门专辑".to_owned(),
+            reason: None,
+            items: album_items,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_home_feed_preserves_shelves_palettes_and_recently_played() {
+        let recs = json!({
+            "data": [
+                {
+                    "id": "rec-top",
+                    "type": "personal-recommendation",
+                    "attributes": {
+                        "title": { "stringForDisplay": "为您精选" },
+                        "reason": { "stringForDisplay": "专属推荐" }
+                    },
+                    "relationships": {
+                        "contents": {
+                            "data": [
+                                {
+                                    "id": "pl.u-1",
+                                    "type": "playlists",
+                                    "attributes": {
+                                        "name": "最爱精选",
+                                        "curatorName": "Apple Music",
+                                        "description": { "short": "每周二更新" },
+                                        "artwork": {
+                                            "url": "https://example.com/{w}x{h}.jpg",
+                                            "bgColor": "fa243c",
+                                            "textColor1": "ffffff",
+                                            "textColor2": "f0d0d4"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "id": "rec-artist",
+                    "type": "personal-recommendation",
+                    "attributes": {
+                        "title": { "stringForDisplay": "因为你听过 霜月はるか" }
+                    },
+                    "relationships": {
+                        "contents": {
+                            "data": [
+                                {
+                                    "id": "123456",
+                                    "type": "albums",
+                                    "attributes": {
+                                        "name": "Cross bouquet",
+                                        "artistName": "霜月はるか",
+                                        "releaseDate": "2024-06-01",
+                                        "artwork": {
+                                            "url": "https://example.com/al/{w}x{h}.jpg",
+                                            "bgColor": "1c2541"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+        let recent = json!({
+            "data": [
+                {
+                    "id": "l.album1",
+                    "type": "library-albums",
+                    "attributes": {
+                        "name": "ローズクイーン",
+                        "artistName": "霜月はるか",
+                        "trackCount": 12
+                    }
+                }
+            ]
+        });
+
+        let feed = build_home_feed(Some(&recs), Some(&recent));
+        assert_eq!(feed.top_picks.len(), 1);
+        assert_eq!(feed.top_picks[0].playlist.title, "最爱精选");
+        assert_eq!(feed.top_picks[0].eyebrow.as_deref(), Some("专属推荐"));
+        assert_eq!(feed.top_picks[0].palette.bg_color.as_deref(), Some("fa243c"));
+        assert_eq!(feed.top_picks[0].palette.text_color1.as_deref(), Some("ffffff"));
+        assert_eq!(feed.recently_played.len(), 1);
+        assert_eq!(feed.recently_played[0].playlist.title, "ローズクイーン");
+        assert_eq!(feed.shelves.len(), 1);
+        assert_eq!(feed.shelves[0].title, "因为你听过 霜月はるか");
+        assert_eq!(feed.shelves[0].items[0].tagline.as_deref(), Some("2024"));
+    }
 }

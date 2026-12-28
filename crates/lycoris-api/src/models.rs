@@ -54,6 +54,55 @@ pub struct UserPlaylist {
     pub track_count: u64,
 }
 
+/// Apple Music 封面预计算调色板（来自 API `attributes.artwork`）。
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ArtworkPalette {
+    /// 主背景色（6 位十六进制，不含 `#`）。
+    pub bg_color: Option<String>,
+    /// 主文字色（6 位十六进制，不含 `#`）。
+    pub text_color1: Option<String>,
+    /// 次文字色（6 位十六进制，不含 `#`）。
+    pub text_color2: Option<String>,
+}
+
+/// Apple Music 主页卡片内容类型。
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum HomeItemKind {
+    #[default]
+    Playlist,
+    Album,
+    Station,
+}
+
+/// Apple Music 主页条目（专辑、歌单或电台），保留眉标、说明与封面调色板。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HomeItem {
+    pub playlist: UserPlaylist,
+    pub kind: HomeItemKind,
+    /// 顶部眉标文案（如“专属推荐”、“新发行”、“精选歌单”）。
+    pub eyebrow: Option<String>,
+    /// 简短编者说明或发行信息。
+    pub tagline: Option<String>,
+    pub palette: ArtworkPalette,
+}
+
+/// Apple Music 主页横向书架分组。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HomeShelf {
+    pub id: String,
+    pub title: String,
+    pub reason: Option<String>,
+    pub items: Vec<HomeItem>,
+}
+
+/// Apple Music 主页完整结构（对齐 macOS / Web Apple Music「主页」排版）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct HomeFeed {
+    pub top_picks: Vec<HomeItem>,
+    pub recently_played: Vec<HomeItem>,
+    pub shelves: Vec<HomeShelf>,
+}
+
 #[derive(Clone, Debug)]
 pub struct RadarTrackPage {
     pub tracks: Vec<Track>,
