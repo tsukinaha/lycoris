@@ -77,6 +77,9 @@ pub struct State {
     pub storefront: Option<String>,
     /// 16-char uppercase hex persistent device GUID.
     pub guid: String,
+    /// Optional non-secret Apple ID email saved for display on session restore.
+    #[serde(default)]
+    pub account_email: Option<String>,
     /// The store session a login minted (`auth/v1/native/fast`): the
     /// account context `createMusicToken` is signed for. Absent on a
     /// state written before the store leg existed.
@@ -208,6 +211,7 @@ mod tests {
             music_token: Some("synthetic-music".into()),
             storefront: Some("jp".into()),
             guid: "ABCDEF0123456789".into(),
+            account_email: Some("user@example.com".into()),
             store_session: None,
         };
         save_to(&state, &path).unwrap();

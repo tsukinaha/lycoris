@@ -15,7 +15,7 @@ pub use account::{
     fetch_anisette_servers, new_client_guid, parse_sidestore_servers, run_apple_id_login,
     run_token_login,
 };
-pub use client::ProtocolClient;
+pub use client::{PlayActivityEventKind, PlayActivityReport, PlayEndReason, ProtocolClient};
 pub use models::{
     ArtworkPalette, Chart, ChartGroup, ChartHistory, ChartPreviewTrack, DecryptKind, HomeFeed,
     HomeItem, HomeItemKind, HomeShelf, LyricResult, PlaybackOption, PlaylistPage, Quality,

@@ -244,6 +244,14 @@ impl AppleAccountSummary {
         let display_name = label
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
+            .or_else(|| {
+                state
+                    .account_email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
             .or_else(|| dsid.map(|id| format!("Apple ID ({id})")))
             .unwrap_or_else(|| format!("Apple Music ({})", status.storefront.to_uppercase()));
         Some(Self {

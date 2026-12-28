@@ -1,7 +1,10 @@
+mod activity;
 mod charts;
 mod library;
 mod lyrics;
 mod search;
+
+pub use activity::{PlayActivityEventKind, PlayActivityReport, PlayEndReason};
 
 use std::io::Read as _;
 use std::time::Duration;

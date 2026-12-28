@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use gpui::{Context, Entity, EventEmitter};
-use lycoris_api::{PlaylistPage, ProtocolClient, Quality, Track, UserPlaylistId};
+use lycoris_api::{
+    CredentialSession, PlayActivityEventKind, PlayActivityReport, PlayEndReason, PlaylistPage,
+    ProtocolClient, Quality, Track, UserPlaylistId,
+};
 use lycoris_audio::{
     AudioCache, AudioPlayer, PlaybackLoadEvent, PlaybackLocation, PreparedPlayback,
     prepare_playback,
@@ -35,6 +38,19 @@ const TRACK_PRESENTATION_TIMEOUT: Duration = Duration::from_millis(450);
 const PRELOAD_MIN_ELAPSED: Duration = Duration::from_secs(5);
 const PRELOAD_REMAINING_THRESHOLD: Duration = Duration::from_secs(25);
 const PRELOAD_READY_TTL: Duration = Duration::from_secs(10 * 60);
+const PLAY_HISTORY_START_THRESHOLD: Duration = Duration::from_secs(3);
+
+struct PlayHistorySession {
+    client: ProtocolClient,
+    credential: CredentialSession,
+    track: Track,
+    container: Option<UserPlaylistId>,
+    persistent_id: String,
+    start_position: Duration,
+    last_position: Duration,
+    started_reported: bool,
+    ended_reported: bool,
+}
 
 type PreparedPlaybackResult = anyhow::Result<(PreparedPlayback, PlaybackLocation, Vec<Quality>)>;
 
@@ -212,7 +228,7 @@ pub(super) fn should_trigger_preload(position: Duration, duration: Option<Durati
 
 enum SourceEnd {
     Reload,
-    Finish,
+    Finish(PlayEndReason),
 }
 
 pub(crate) struct Playback {
@@ -225,6 +241,7 @@ pub(crate) struct Playback {
     pub(super) protocol_client: Option<ProtocolClient>,
     pub(super) playlist_page_requests: SingleFlight<PlaylistPageKey, PlaylistPage>,
     pub(super) background_tick_wake: Option<mpsc::Sender<()>>,
+    history_session: Option<PlayHistorySession>,
     #[cfg(target_os = "linux")]
     pub(super) mpris: Option<MprisHandle>,
     #[cfg(target_os = "linux")]
@@ -274,6 +291,7 @@ impl Playback {
             protocol_client,
             playlist_page_requests,
             background_tick_wake: None,
+            history_session: None,
             #[cfg(target_os = "linux")]
             mpris: None,
             #[cfg(target_os = "linux")]
@@ -307,7 +325,7 @@ impl Playback {
         self.state.load.invalidate();
         self.state.preload.invalidate();
         self.cancel_history_sync();
-        self.stop_source(SourceEnd::Finish);
+        self.stop_source(SourceEnd::Finish(PlayEndReason::SelectedDifferentItem));
     }
 
     pub(super) fn clear_session(&mut self, cx: &mut Context<Self>) {
@@ -645,9 +663,63 @@ impl PlaybackLoad {
 }
 
 impl Playback {
-    pub(super) fn cancel_history_sync(&mut self) {}
+    pub(super) fn cancel_history_sync(&mut self) {
+        self.history_session = None;
+    }
 
-    pub(super) fn report_recent_play(&mut self, _elapsed: Duration) {}
+    pub(super) fn report_recent_play(&mut self, elapsed: Duration) {
+        let Some(session) = self.history_session.as_mut() else {
+            return;
+        };
+        session.last_position = self.state.position;
+        if session.started_reported || elapsed < PLAY_HISTORY_START_THRESHOLD {
+            return;
+        }
+        session.started_reported = true;
+        let client = session.client.clone();
+        let credential = session.credential.clone();
+        let report = PlayActivityReport {
+            track: session.track.clone(),
+            container: session.container.clone(),
+            persistent_id: session.persistent_id.clone(),
+            start_position_ms: session.start_position.as_millis() as u64,
+            kind: PlayActivityEventKind::Start,
+        };
+        drop(RUNTIME.spawn(async move {
+            let _ = client.report_play_activity(&credential, report).await;
+        }));
+    }
+
+    fn flush_history_end(&mut self, reason: PlayEndReason) {
+        let Some(mut session) = self.history_session.take() else {
+            return;
+        };
+        if !session.started_reported || session.ended_reported {
+            return;
+        }
+        session.ended_reported = true;
+        let end_position = if reason == PlayEndReason::NaturalEnd && session.track.duration_seconds > 0
+        {
+            Duration::from_secs(session.track.duration_seconds)
+        } else {
+            session.last_position.max(self.state.position)
+        };
+        let report = PlayActivityReport {
+            track: session.track,
+            container: session.container,
+            persistent_id: session.persistent_id,
+            start_position_ms: session.start_position.as_millis() as u64,
+            kind: PlayActivityEventKind::End {
+                end_position_ms: end_position.as_millis() as u64,
+                reason,
+            },
+        };
+        let client = session.client;
+        let credential = session.credential;
+        drop(RUNTIME.spawn(async move {
+            let _ = client.report_play_activity(&credential, report).await;
+        }));
+    }
 
     fn stop_source(&mut self, end: SourceEnd) {
         let played = self
@@ -656,13 +728,16 @@ impl Playback {
             .as_deref()
             .map(AudioPlayer::stop)
             .unwrap_or_default();
+        if let SourceEnd::Finish(reason) = end {
+            self.flush_history_end(reason);
+        }
         self.state.end_source(played, end);
     }
 
     pub(super) fn shutdown(&mut self) {
         self.state.load.invalidate();
         self.state.preload.invalidate();
-        self.stop_source(SourceEnd::Finish);
+        self.stop_source(SourceEnd::Finish(PlayEndReason::ExitedApplication));
         self.state.audio.take();
     }
 
@@ -788,7 +863,7 @@ impl Playback {
             self.stop_source(SourceEnd::Reload);
             quality
         } else {
-            self.stop_source(SourceEnd::Finish);
+            self.stop_source(SourceEnd::Finish(PlayEndReason::SelectedDifferentItem));
             self.preferences.read(cx).settings.playback_quality
         };
         let same_track = (self.state.current_track == Some(index)
@@ -850,6 +925,10 @@ impl Playback {
         self.maybe_load_queue_recommendations(false, cx);
 
         let track_title = track.title.clone();
+        let history_track = track.as_ref().clone();
+        let history_container = self.state.queue.as_ref().map(|q| q.playlist_id.clone());
+        let history_client = client.clone();
+        let history_credential = credential.clone();
         let (sender, mut receiver) = mpsc::channel(1);
         let cancel = self.state.load.cancel.clone();
         let preload_key = PreloadKey {
@@ -964,6 +1043,19 @@ impl Playback {
                                         audio.set_volume(this.preferences.read(cx).settings.volume);
                                     }
                                     this.state.started = true;
+                                    if reload_quality.is_none() || this.history_session.is_none() {
+                                        this.history_session = Some(PlayHistorySession {
+                                            client: history_client.clone(),
+                                            credential: history_credential.clone(),
+                                            track: history_track.clone(),
+                                            container: history_container.clone(),
+                                            persistent_id: PlayActivityReport::new_persistent_id(),
+                                            start_position: resume_at,
+                                            last_position: resume_at,
+                                            started_reported: false,
+                                            ended_reported: false,
+                                        });
+                                    }
                                     this.wake_playback_tick();
                                 }
                                 Err(error) => {
@@ -1053,7 +1145,7 @@ impl Playback {
             return;
         }
         self.state.load.invalidate();
-        self.stop_source(SourceEnd::Finish);
+        self.stop_source(SourceEnd::Finish(PlayEndReason::Paused));
         self.state.load.clear();
         self.wake_playback_tick();
         self.state.position = Duration::ZERO;
@@ -1167,6 +1259,7 @@ impl Playback {
             self.seek_to(Duration::ZERO, cx);
             return;
         }
+        self.flush_history_end(PlayEndReason::SkippedBackwards);
         self.start_playback(previous, Duration::ZERO, None, true, cx);
     }
 
@@ -1174,6 +1267,12 @@ impl Playback {
         if self.state.current_track.is_none() {
             return;
         }
+        let end_reason = if automatic {
+            PlayEndReason::NaturalEnd
+        } else {
+            PlayEndReason::SkippedForwards
+        };
+        self.flush_history_end(end_reason);
         let continuation = self
             .state
             .queue
@@ -1186,7 +1285,7 @@ impl Playback {
         }
 
         self.state.load.invalidate();
-        self.stop_source(SourceEnd::Finish);
+        self.stop_source(SourceEnd::Finish(end_reason));
         self.state.load.clear();
         self.wake_playback_tick();
         if can_extend {
@@ -1319,7 +1418,7 @@ mod tests {
         state.end_source(Duration::from_secs(5), SourceEnd::Reload);
         assert!(!state.started);
         state.started = true;
-        state.end_source(Duration::from_secs(10), SourceEnd::Finish);
+        state.end_source(Duration::from_secs(10), SourceEnd::Finish(PlayEndReason::NaturalEnd));
         assert!(!state.started);
     }
 

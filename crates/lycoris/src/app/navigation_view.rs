@@ -102,7 +102,14 @@ impl NavigationView {
             .as_ref()
             .map(|profile| profile.nickname.clone())
             .unwrap_or_else(|| "Apple Music用户".to_owned());
-        let mut avatar = Avatar::new().name(name.clone()).with_size(px(38.));
+        let avatar_label = name
+            .split(" · ")
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&name)
+            .to_owned();
+        let mut avatar = Avatar::new().name(avatar_label).with_size(px(38.));
         if let Some(url) = self
             .account
             .read(cx)

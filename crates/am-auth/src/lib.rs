@@ -234,6 +234,10 @@ impl Session {
         self.state.services = spd.services().map(str::to_string).collect();
         let pet = spd.pet.ok_or(AuthError::TwoFaRequired)?;
         self.state.dsid = Some(spd.dsid);
+        let trimmed_user = user.trim();
+        if !trimmed_user.is_empty() {
+            self.state.account_email = Some(trimmed_user.to_string());
+        }
         // The plist carries GsIdmsToken base64-encoded; the store keeps
         // the decoded bytes (and re-encodes on save).
         use base64::Engine as _;

@@ -34,6 +34,44 @@ impl ProtocolClient {
             let summary = credential
                 .snapshot()
                 .context("Apple Music 未登录")?;
+
+            // 1. 优先从 Apple Music 社交资料获取真实昵称与头像（与 music.apple.com 一致）。
+            let (mut profile_name, mut avatar_url) = client
+                .catalog_get_json_blocking(
+                    &credential,
+                    "/v1/me/social/profile?art[social-profiles:url]=c",
+                )
+                .or_else(|_| {
+                    client.catalog_get_json_blocking(&credential, "/v1/me/social/profile")
+                })
+                .ok()
+                .map(|json| parse_social_profile(&json))
+                .unwrap_or((None, None));
+
+            // 2. 若未开启社交资料，尝试 `/v1/me/account?meta=subscription` 获取账号关联资料。
+            if (profile_name.is_none() || avatar_url.is_none())
+                && let Ok(account_json) = client.catalog_get_json_blocking(
+                    &credential,
+                    "/v1/me/account?meta=subscription",
+                )
+            {
+                let (acc_name, acc_avatar) = parse_social_profile(&account_json);
+                if profile_name.is_none() {
+                    profile_name = acc_name;
+                }
+                if avatar_url.is_none() {
+                    avatar_url = acc_avatar;
+                }
+            }
+
+            // 3. 若仍无昵称，从个人混音歌单（如“inahaさんのApple Music” / “inaha's Apple Music”）提取真实用户名。
+            if profile_name.is_none()
+                && let Ok(recs) = client
+                    .catalog_get_json_blocking(&credential, "/v1/me/recommendations?limit=5")
+            {
+                profile_name = extract_name_from_personal_mixes(&recs);
+            }
+
             let sf_name = client
                 .catalog_get_json_blocking(&credential, "/v1/me/storefront")
                 .ok()
@@ -46,14 +84,24 @@ impl ProtocolClient {
                         .as_str()
                         .map(str::to_owned)
                 });
+
+            let base_name = profile_name.unwrap_or_else(|| {
+                if let Some((local, _)) = summary.display_name.split_once('@')
+                    && !local.trim().is_empty()
+                {
+                    local.trim().to_owned()
+                } else {
+                    summary.display_name.clone()
+                }
+            });
             let nickname = match sf_name {
-                Some(region) => format!("{} · {}", summary.display_name, region),
-                None => summary.display_name.clone(),
+                Some(region) => format!("{base_name} · {region}"),
+                None => base_name,
             };
             Ok(UserProfile {
                 id: summary.account_id.to_string(),
                 nickname,
-                avatar_url: None,
+                avatar_url,
             })
         })
         .await
@@ -931,6 +979,124 @@ impl ProtocolClient {
     }
 }
 
+fn parse_social_profile_attrs(attrs: &Value) -> (Option<String>, Option<String>) {
+    let name = attrs
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let first = attrs
+                .get("firstName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            let last = attrs
+                .get("lastName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            let combined = format!("{first} {last}").trim().to_owned();
+            (!combined.is_empty()).then_some(combined)
+        })
+        .or_else(|| {
+            attrs
+                .get("handle")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_start_matches('@'))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+
+    let avatar = extract_artwork_url(attrs, 256).map(|url| {
+        url.replace("{f}", "jpg")
+            .replace("{c}", "")
+    });
+    (name, avatar)
+}
+
+fn parse_social_profile(json: &Value) -> (Option<String>, Option<String>) {
+    let mut best_name: Option<String> = None;
+    let mut best_avatar: Option<String> = None;
+
+    let mut absorb = |attrs: &Value| {
+        let (name, avatar) = parse_social_profile_attrs(attrs);
+        if best_name.is_none() {
+            best_name = name;
+        }
+        if best_avatar.is_none() {
+            best_avatar = avatar;
+        }
+    };
+
+    if let Some(entries) = json.get("data").and_then(Value::as_array) {
+        for entry in entries {
+            if let Some(attrs) = entry.get("attributes") {
+                absorb(attrs);
+            }
+        }
+    }
+    if let Some(resources) = json.get("resources").and_then(Value::as_object) {
+        for key in ["personal-social-profiles", "social-profiles", "accounts"] {
+            if let Some(map) = resources.get(key).and_then(Value::as_object) {
+                for item in map.values() {
+                    if let Some(attrs) = item.get("attributes") {
+                        absorb(attrs);
+                    }
+                }
+            }
+        }
+    }
+    (best_name, best_avatar)
+}
+
+fn extract_name_from_curator(curator: &str) -> Option<String> {
+    let trimmed = curator.trim();
+    for suffix in [
+        "さんのApple Music",
+        "さんの Apple Music",
+        "的Apple Music",
+        "的 Apple Music",
+        "'s Apple Music",
+        "’s Apple Music",
+        "的资料库",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            let cleaned = prefix.trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_name_from_personal_mixes(recs: &Value) -> Option<String> {
+    let groups = recs.get("data")?.as_array()?;
+    for group in groups {
+        let Some(contents) = group
+            .get("relationships")
+            .and_then(|r| r.get("contents"))
+            .and_then(|c| c.get("data"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for item in contents {
+            if let Some(curator) = item
+                .get("attributes")
+                .and_then(|a| a.get("curatorName"))
+                .and_then(Value::as_str)
+                && let Some(name) = extract_name_from_curator(curator)
+            {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 fn parse_embedded_playlist_tracks(
     meta: &Value,
     resolved_playlist: &mut UserPlaylist,
@@ -1585,5 +1751,38 @@ mod tests {
             pl.cover_url.as_deref(),
             Some("https://example.com/mix/600x600.jpg")
         );
+    }
+
+    #[test]
+    fn parses_social_profile_and_personal_mix_curator_name() {
+        let social = json!({
+            "data": [{
+                "id": "u.abc",
+                "type": "social-profiles",
+                "attributes": {
+                    "name": "inaha",
+                    "handle": "@inaha",
+                    "artwork": {
+                        "url": "https://is1-ssl.mzstatic.com/image/thumb/avatar/{w}x{h}cc.{f}"
+                    }
+                }
+            }]
+        });
+        let (name, avatar) = parse_social_profile(&social);
+        assert_eq!(name.as_deref(), Some("inaha"));
+        assert_eq!(
+            avatar.as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/avatar/256x256cc.jpg")
+        );
+
+        assert_eq!(
+            extract_name_from_curator("inahaさんのApple Music").as_deref(),
+            Some("inaha")
+        );
+        assert_eq!(
+            extract_name_from_curator("Alice's Apple Music").as_deref(),
+            Some("Alice")
+        );
+        assert_eq!(extract_name_from_curator("Apple Music"), None);
     }
 }
