@@ -9,6 +9,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    spinner::Spinner,
     table::DataTable,
     tooltip::Tooltip,
     v_flex,
@@ -32,7 +33,7 @@ use super::{
 };
 use crate::design::{ButtonLabel as _, TEXT_SM, TEXT_XS, text_scale};
 use crate::http::cached_image_source;
-use crate::icons::{MediaIcon, media_icon};
+use crate::icons::{MediaIcon, media_icon, media_icon_hsla};
 use crate::library::{FavoriteTarget, PinAction, playlist_cover};
 use crate::runtime::RUNTIME;
 use crate::settings::PersistedLibraryView;
@@ -1185,6 +1186,42 @@ impl BrowserView {
         let owner_identity = owner.zip(owner_avatar_url);
         let has_tracks = !self.track_table.read(cx).delegate().tracks().is_empty();
         let favorite_button = self.favorite_button(&playlist.id, cx);
+        let batch_progress = self
+            .batch_download
+            .as_ref()
+            .filter(|b| b.playlist_id == playlist.id)
+            .map(|b| (b.completed, b.total));
+        let download_button = Button::new("download-all")
+            .outline()
+            .rounded(px(999.))
+            .h(px(44.))
+            .px_4()
+            .tooltip(if batch_progress.is_some() {
+                "点击取消批量下载"
+            } else {
+                "下载当前列表全部曲目（保存至 ~/Music/Lycoris）"
+            })
+            .disabled(!has_tracks && batch_progress.is_none())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_size(TEXT_SM * scale.body)
+                    .text_color(theme.foreground)
+                    .child(if batch_progress.is_some() {
+                        Spinner::new()
+                            .with_size(px(15.))
+                            .color(theme.primary)
+                            .into_any_element()
+                    } else {
+                        media_icon_hsla(MediaIcon::Download, theme.foreground, px(16.))
+                    })
+                    .child(match batch_progress {
+                        Some((done, total)) => format!("下载中 {done}/{total}"),
+                        None => "下载全部".to_owned(),
+                    }),
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_playlist_download(cx)));
         let (title_size, title_line_height) = detail_title_size(
             compact,
             narrow,
@@ -1322,6 +1359,7 @@ impl BrowserView {
                                                 this.select_track(None, cx)
                                             })),
                                     )
+                                    .child(download_button)
                                     .children(favorite_button),
                             ),
                     ),

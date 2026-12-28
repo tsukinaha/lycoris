@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use am_media::hls;
 use anyhow::{Context as _, Result, anyhow, bail};
 use bytes::Bytes;
-use directories::ProjectDirs;
+use directories::{ProjectDirs, UserDirs};
 use futures_util::Stream;
 use hashbrown::HashMap;
 use lycoris_api::{
@@ -241,6 +241,91 @@ impl AudioCache {
         Ok(())
     }
 
+    /// 若本地缓存已存在该音质的完整 `.m4a` 文件，直接复制到目标路径。
+    pub(crate) async fn copy_cached_to(
+        &self,
+        track: &Track,
+        quality: Quality,
+        dest_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Option<u64>> {
+        let key = track_cache_key(track, quality);
+        let lock = self.key_lock(&key);
+        let _guard = cancel
+            .run_until_cancelled(lock.lock())
+            .await
+            .ok_or_else(|| anyhow!("下载已取消"))?;
+        let src_path = self.entry_path(&key);
+        let Ok(meta) = fs::metadata(&src_path) else {
+            return Ok(None);
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return Ok(None);
+        }
+        let dest = dest_path.to_path_buf();
+        let src = src_path.clone();
+        let size = cancel
+            .run_until_cancelled(tokio::task::spawn_blocking(move || {
+                copy_file_atomic(&src, &dest)
+            }))
+            .await
+            .ok_or_else(|| anyhow!("下载已取消"))?
+            .context("复制缓存音频任务异常退出")??;
+        self.touch_entry(&key, size).await;
+        Ok(Some(size))
+    }
+
+    /// 完整下载并纯 Rust 解密一首 Apple Music HLS 曲目至目标 `.m4a` 文件，
+    /// 同时顺带写入本地音频缓存以便后续秒播。
+    pub(crate) async fn download_hls_to_file(
+        &self,
+        credential: &CredentialSession,
+        track: &Track,
+        option: &PlaybackOption,
+        dest_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<u64> {
+        if let Some(size) = self
+            .copy_cached_to(track, option.quality, dest_path, cancel)
+            .await?
+        {
+            return Ok(size);
+        }
+
+        let key = track_cache_key(track, option.quality);
+        let key_opt = option.clone();
+        let key_cred = credential.clone();
+        let keys = cancel
+            .run_until_cancelled(tokio::task::spawn_blocking(move || {
+                fetch_track_keys(&key_cred, &key_opt)
+            }))
+            .await
+            .ok_or_else(|| anyhow!("下载已取消"))?
+            .context("DRM 密钥获取任务异常退出")??;
+
+        let dl_option = option.clone();
+        let dl_cancel = cancel.clone();
+        let dl_dest = dest_path.to_path_buf();
+        let cache_final = self.entry_path(&key);
+        let cache_clone = self.clone();
+        let key_clone = key.clone();
+
+        let size = cancel
+            .run_until_cancelled(tokio::task::spawn_blocking(move || {
+                let bytes = write_decrypted_hls_file(&dl_option, keys, &dl_dest, &dl_cancel)?;
+                if !cache_final.exists()
+                    && copy_file_atomic(&dl_dest, &cache_final).is_ok()
+                {
+                    cache_clone.record_completed_sync(key_clone, bytes);
+                }
+                Ok::<u64, anyhow::Error>(bytes)
+            }))
+            .await
+            .ok_or_else(|| anyhow!("下载已取消"))?
+            .context("音频下载解密任务异常退出")??;
+        Ok(size)
+    }
+
     /// 流式拉取并纯 Rust 解密 Apple Music HLS（FairPlay `cbcs` 或 Widevine `cenc`），
     /// 解密后的标准 clear fMP4（`.m4a`）边播放边落盘缓存。
     pub(crate) async fn prepare_hls_decrypted(
@@ -448,6 +533,145 @@ impl AudioCache {
             let _ = fs::remove_file(self.entry_path(&key));
             index.entries.remove(&key);
             total = total.saturating_sub(size);
+        }
+    }
+}
+
+pub fn default_download_dir() -> PathBuf {
+    if let Some(user_dirs) = UserDirs::new() {
+        if let Some(audio_dir) = user_dirs.audio_dir() {
+            return audio_dir.join("Lycoris");
+        }
+        return user_dirs.home_dir().join("Music").join("Lycoris");
+    }
+    ProjectDirs::from("dev", "lycoris", "Lycoris")
+        .map(|dirs| dirs.data_local_dir().join("downloads"))
+        .unwrap_or_else(|| PathBuf::from("Lycoris-Downloads"))
+}
+
+pub fn sanitize_filename(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_space = false;
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => ' ',
+            c => c,
+        };
+        if mapped.is_whitespace() {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(mapped);
+            last_space = false;
+        }
+    }
+    let trimmed = out.trim().trim_matches('.');
+    let mut clipped: String = trimmed.chars().take(120).collect();
+    let trimmed_end = clipped.trim_end().trim_end_matches('.').to_owned();
+    clipped = trimmed_end;
+    if clipped.is_empty() {
+        "untitled".to_owned()
+    } else {
+        clipped
+    }
+}
+
+pub fn track_download_path(
+    base_dir: &Path,
+    collection: Option<&str>,
+    track_number: Option<usize>,
+    track: &Track,
+    quality: Quality,
+) -> PathBuf {
+    let dir = match collection.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(folder) => base_dir.join(sanitize_filename(folder)),
+        None => base_dir.to_path_buf(),
+    };
+    let title = sanitize_filename(&track.title);
+    let artist = sanitize_filename(&track.artists);
+    let stem = match (collection.is_some(), track_number, artist.as_str()) {
+        (true, Some(num), "untitled") => format!("{num:02} - {title}"),
+        (true, Some(num), _) => format!("{num:02} - {artist} - {title}"),
+        (true, None, "untitled") => title,
+        (true, None, _) => format!("{artist} - {title}"),
+        (false, _, "untitled") => format!("{title} [{}]", quality.badge_label()),
+        (false, _, _) => format!("{artist} - {title} [{}]", quality.badge_label()),
+    };
+    dir.join(format!("{stem}.m4a"))
+}
+
+fn copy_file_atomic(src: &Path, dest: &Path) -> Result<u64> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建下载目录 {}", parent.display()))?;
+    }
+    let tmp = dest.with_extension(format!("m4a.{}.part", std::process::id()));
+    let copied = fs::copy(src, &tmp)
+        .with_context(|| format!("无法写入目标文件 {}", tmp.display()))?;
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("无法保存文件 {}", dest.display()));
+    }
+    Ok(copied)
+}
+
+fn write_decrypted_hls_file(
+    option: &PlaybackOption,
+    keys: TrackKeys,
+    dest_path: &Path,
+    cancel: &CancellationToken,
+) -> Result<u64> {
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建下载目录 {}", parent.display()))?;
+    }
+    let bootstrap = bootstrap_hls_stream(option, keys, cancel)?;
+    let part_path = dest_path.with_extension(format!("m4a.{}.part", std::process::id()));
+    let result = (|| -> Result<u64> {
+        let file = File::create(&part_path)
+            .with_context(|| format!("无法创建临时文件 {}", part_path.display()))?;
+        let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
+        let mut total = 0u64;
+        writer.write_all(&bootstrap.init_clear)?;
+        total += bootstrap.init_clear.len() as u64;
+        if !bootstrap.first_segment.is_empty() {
+            writer.write_all(&bootstrap.first_segment)?;
+            total += bootstrap.first_segment.len() as u64;
+        }
+        for (idx, seg) in option
+            .media
+            .segments
+            .iter()
+            .enumerate()
+            .skip(bootstrap.remaining_start)
+        {
+            anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
+            let clear = decrypt_one_segment(option, &bootstrap.state, idx, seg)?;
+            if !clear.is_empty() {
+                writer.write_all(&clear)?;
+                total += clear.len() as u64;
+            }
+        }
+        writer.flush()?;
+        Ok(total)
+    })();
+
+    match result {
+        Ok(total) if total > 0 => {
+            fs::rename(&part_path, dest_path)
+                .with_context(|| format!("无法保存下载文件 {}", dest_path.display()))?;
+            Ok(total)
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(&part_path);
+            bail!("下载结果为空");
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            Err(err)
         }
     }
 }
@@ -878,6 +1102,47 @@ mod tests {
         buf.extend_from_slice(&20u32.to_be_bytes());
         buf.extend_from_slice(b"moof"); // truncated box (claims 20 bytes, only 8 present)
         assert_eq!(trimmed_mp4_len(&buf), 12);
+    }
+
+    #[test]
+    fn sanitize_filename_and_download_paths_handle_special_chars() {
+        assert_eq!(sanitize_filename("a/b:c*d?\"e<f>g|h"), "a_b_c_d__e_f_g_h");
+        assert_eq!(sanitize_filename("  ...  "), "untitled");
+
+        let track = Track {
+            song_id: Some(1),
+            singer_id: None,
+            song_type: 0,
+            mid: "1".into(),
+            media_mid: None,
+            audio_traits: vec![],
+            title: "schwarzweiß ~霧の向こう~".into(),
+            artists: "霜月はるか / Revo".into(),
+            artist_details: vec![],
+            album: "Cross bouquet".into(),
+            album_mid: String::new(),
+            cover_url: None,
+            duration_seconds: 240,
+        };
+        let base = Path::new("/tmp/Lycoris");
+        let single = track_download_path(base, None, None, &track, Quality::Lossless);
+        assert_eq!(
+            single,
+            PathBuf::from("/tmp/Lycoris/霜月はるか _ Revo - schwarzweiß ~霧の向こう~ [无损].m4a")
+        );
+        let album = track_download_path(
+            base,
+            Some("Cross: bouquet"),
+            Some(3),
+            &track,
+            Quality::HiResLossless,
+        );
+        assert_eq!(
+            album,
+            PathBuf::from(
+                "/tmp/Lycoris/Cross_ bouquet/03 - 霜月はるか _ Revo - schwarzweiß ~霧の向こう~.m4a"
+            )
+        );
     }
 
     #[tokio::test]

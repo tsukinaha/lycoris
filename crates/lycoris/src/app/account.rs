@@ -723,6 +723,7 @@ impl LyruneView {
             browser.liked_state_loading.clear();
             browser.liked_toggle_loading.clear();
             browser.pending_playlist_favorites.clear();
+            browser.cancel_downloads();
             browser.library_loading = false;
             browser.main_content = MainContent::Home;
             browser.navigation_history.clear();

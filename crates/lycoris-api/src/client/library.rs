@@ -1071,9 +1071,7 @@ fn parse_home_item(entry: &Value, default_eyebrow: Option<&str>) -> Option<HomeI
             Some(HomeItem {
                 playlist,
                 kind: HomeItemKind::Playlist,
-                eyebrow: default_eyebrow
-                    .map(str::to_owned)
-                    .or_else(|| Some("精选歌单".to_owned())),
+                eyebrow: default_eyebrow.map(str::to_owned),
                 tagline,
                 palette,
             })
@@ -1087,9 +1085,7 @@ fn parse_home_item(entry: &Value, default_eyebrow: Option<&str>) -> Option<HomeI
             Some(HomeItem {
                 playlist,
                 kind: HomeItemKind::Playlist,
-                eyebrow: default_eyebrow
-                    .map(str::to_owned)
-                    .or_else(|| Some("资料库歌单".to_owned())),
+                eyebrow: default_eyebrow.map(str::to_owned),
                 tagline,
                 palette,
             })
@@ -1115,9 +1111,7 @@ fn parse_home_item(entry: &Value, default_eyebrow: Option<&str>) -> Option<HomeI
             Some(HomeItem {
                 playlist,
                 kind: HomeItemKind::Album,
-                eyebrow: default_eyebrow
-                    .map(str::to_owned)
-                    .or_else(|| Some("专辑".to_owned())),
+                eyebrow: default_eyebrow.map(str::to_owned),
                 tagline,
                 palette,
             })
@@ -1132,9 +1126,7 @@ fn parse_home_item(entry: &Value, default_eyebrow: Option<&str>) -> Option<HomeI
             Some(HomeItem {
                 playlist,
                 kind: HomeItemKind::Album,
-                eyebrow: default_eyebrow
-                    .map(str::to_owned)
-                    .or_else(|| Some("资料库专辑".to_owned())),
+                eyebrow: default_eyebrow.map(str::to_owned),
                 tagline,
                 palette,
             })
@@ -1217,14 +1209,7 @@ fn build_home_feed(recommendations: Option<&Value>, recent_played: Option<&Value
     let mut top_picks = Vec::new();
     if shelves.len() >= 2 && is_top_picks_title(&shelves[0].title) {
         let first = shelves.remove(0);
-        for mut item in first.items.into_iter().take(10) {
-            if item.eyebrow.is_none() {
-                item.eyebrow = Some(match item.kind {
-                    HomeItemKind::Album => "精选专辑".to_owned(),
-                    HomeItemKind::Playlist => "精选歌单".to_owned(),
-                    HomeItemKind::Station => "精选电台".to_owned(),
-                });
-            }
+        for item in first.items.into_iter().take(10) {
             top_picks.push(item);
         }
     } else if !shelves.is_empty() {

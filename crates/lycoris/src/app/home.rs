@@ -27,7 +27,7 @@ use super::browser::BrowserView;
 use super::{page_horizontal_padding, page_top_padding};
 use crate::design::{ButtonLabel as _, TEXT_SM, TEXT_XS, text_scale};
 use crate::icons::{MediaIcon, media_icon_hsla};
-use crate::library::playlist_cover;
+use crate::library::{playlist_cover, playlist_cover_top_rounded};
 use crate::runtime::RUNTIME;
 
 const HOME_MAX_WIDTH: Pixels = px(1400.);
@@ -324,15 +324,30 @@ impl BrowserView {
         // 2. 构建各个 Apple Music 横向书架
         let mut sections: Vec<AnyElement> = Vec::new();
 
-        // 2a. 「为您精选」(Top Picks for You) — 眉标 + 封面 + 封面主色渐变压脚
+        // 2a. 「为您精选」(Top Picks for You) — 眉标（仅在存在差异化眉标时显示）+ 圆角封面 + 封面主色渐变压脚
         let top_picks = self.home.feed.top_picks.clone();
         if !top_picks.is_empty() {
             let shelf_handle = self.home.shelf_handle("top-picks");
+            let distinct_eyebrows: std::collections::HashSet<&str> = top_picks
+                .iter()
+                .filter_map(|item| item.eyebrow.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            // 仅当眉标能提供差异化信息（至少 2 种不同标签，避免整行重复刷屏“精选歌单”）时才展示眉标行。
+            let show_eyebrows = distinct_eyebrows.len() > 1;
             let cards = top_picks
                 .into_iter()
                 .enumerate()
                 .map(|(index, item)| {
-                    self.render_top_pick_card(index, item, top_pick_width, scale_factor, cx)
+                    self.render_top_pick_card(
+                        index,
+                        item,
+                        top_pick_width,
+                        show_eyebrows,
+                        scale_factor,
+                        cx,
+                    )
                 })
                 .collect::<Vec<_>>();
             sections.push(self.render_horizontal_shelf(
@@ -554,24 +569,14 @@ impl BrowserView {
                     .min_w_0()
                     .gap(px(2.))
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(
-                                        if narrow { px(18.) } else { px(20.) } * scale.title,
-                                    )
-                                    .font_bold()
-                                    .text_color(theme.foreground)
-                                    .child(title_owned),
+                        div()
+                            .truncate()
+                            .text_size(
+                                if narrow { px(18.) } else { px(20.) } * scale.title,
                             )
-                            .child(media_icon_hsla(
-                                MediaIcon::Forward,
-                                theme.muted_foreground.opacity(0.75),
-                                px(16.),
-                            )),
+                            .font_bold()
+                            .text_color(theme.foreground)
+                            .child(title_owned),
                     )
                     .when_some(reason.map(str::to_owned), |col, reason| {
                         col.child(
@@ -646,22 +651,19 @@ impl BrowserView {
     }
 
     /// Apple Music「为您精选」(Top Picks for You) 标志性大卡片：
-    /// 顶部小号眉标 + 圆角全出血封面 + 封面主色渐变压脚 + 悬停左下播放圆钮。
+    /// 可选眉标 + 顶部圆角全出血封面 + 封面主色渐变压脚（显式底角圆角）+ 悬停左下播放圆钮。
     fn render_top_pick_card(
         &self,
         index: usize,
         item: HomeItem,
         card_width: Pixels,
+        show_eyebrow: bool,
         scale_factor: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
         let scale = text_scale(cx);
         let theme = cx.theme().clone();
-        let eyebrow = item.eyebrow.clone().unwrap_or_else(|| match item.kind {
-            HomeItemKind::Album => "精选专辑".to_owned(),
-            HomeItemKind::Playlist => "精选歌单".to_owned(),
-            HomeItemKind::Station => "精选电台".to_owned(),
-        });
+        let eyebrow = item.eyebrow.clone().unwrap_or_default();
         let title = item.playlist.title.clone();
         let subtitle = item_subtitle(&item);
         let tagline = item.tagline.clone();
@@ -670,7 +672,13 @@ impl BrowserView {
             theme.secondary,
             theme.foreground,
         );
-        let cover = playlist_cover(&item.playlist, card_width, px(0.), scale_factor, cx);
+        let cover = playlist_cover_top_rounded(
+            &item.playlist,
+            card_width,
+            TOP_PICK_RADIUS,
+            scale_factor,
+            cx,
+        );
         let playlist = item.playlist;
         let group_name = SharedString::from(format!("home-top-pick-group-{index}"));
         let card_id = SharedString::from(format!("home-top-pick-{index}"));
@@ -679,15 +687,18 @@ impl BrowserView {
             .w(card_width)
             .flex_shrink_0()
             .gap(px(6.))
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_size(TEXT_XS * scale.small)
-                    .font_medium()
-                    .text_color(theme.muted_foreground)
-                    .child(eyebrow),
-            )
+            .when(show_eyebrow, |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .h(px(16.))
+                        .truncate()
+                        .text_size(TEXT_XS * scale.small)
+                        .font_medium()
+                        .text_color(theme.muted_foreground)
+                        .child(eyebrow),
+                )
+            })
             .child(
                 div()
                     .id(card_id)
@@ -695,9 +706,6 @@ impl BrowserView {
                     .group(group_name.clone())
                     .w(card_width)
                     .rounded(TOP_PICK_RADIUS)
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(theme.border.opacity(0.38))
                     .shadow_md()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -706,32 +714,37 @@ impl BrowserView {
                     .child(
                         v_flex()
                             .w_full()
+                            .rounded(TOP_PICK_RADIUS)
                             .child(
                                 div()
                                     .debug_selector(move || format!("home-top-pick-cover-{index}"))
                                     .relative()
                                     .w(card_width)
                                     .h(card_width)
-                                    .overflow_hidden()
+                                    .rounded_tl(TOP_PICK_RADIUS)
+                                    .rounded_tr(TOP_PICK_RADIUS)
+                                    .bg(bg_top)
                                     .child(cover)
                                     .child(
-                                        // 封面底部轻微过渡到色卡压脚
+                                        // 封面底部柔和过渡到色卡压脚，避免生硬横线
                                         div()
                                             .absolute()
                                             .left_0()
                                             .right_0()
                                             .bottom_0()
-                                            .h(px(40.))
+                                            .h(px(56.))
                                             .bg(linear_gradient(
                                                 180.,
                                                 linear_color_stop(bg_top.opacity(0.), 0.),
-                                                linear_color_stop(bg_top.opacity(0.42), 1.),
+                                                linear_color_stop(bg_top.opacity(0.62), 1.),
                                             )),
                                     )
                                     .child(
                                         div()
                                             .absolute()
                                             .inset_0()
+                                            .rounded_tl(TOP_PICK_RADIUS)
+                                            .rounded_tr(TOP_PICK_RADIUS)
                                             .bg(rgba(0x00000028))
                                             .opacity(0.)
                                             .group_hover(group_name.clone(), |s| s.opacity(1.)),
@@ -766,6 +779,8 @@ impl BrowserView {
                                     .px(px(14.))
                                     .py(px(11.))
                                     .justify_between()
+                                    .rounded_bl(TOP_PICK_RADIUS)
+                                    .rounded_br(TOP_PICK_RADIUS)
                                     .bg(linear_gradient(
                                         180.,
                                         linear_color_stop(bg_top, 0.),
@@ -855,15 +870,13 @@ impl BrowserView {
                             .relative()
                             .size(cover_size)
                             .rounded(SQUARE_CARD_RADIUS)
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(theme.border.opacity(0.42))
                             .shadow_sm()
                             .child(cover)
                             .child(
                                 div()
                                     .absolute()
                                     .inset_0()
+                                    .rounded(SQUARE_CARD_RADIUS)
                                     .bg(rgba(0x0000002e))
                                     .opacity(0.)
                                     .group_hover(group_name.clone(), |s| s.opacity(1.)),
@@ -1015,6 +1028,7 @@ impl BrowserView {
                                     div()
                                         .absolute()
                                         .inset_0()
+                                        .rounded(SQUARE_CARD_RADIUS)
                                         .bg(rgba(0x0000001f))
                                         .opacity(0.)
                                         .group_hover(group_name, |s| s.opacity(1.)),

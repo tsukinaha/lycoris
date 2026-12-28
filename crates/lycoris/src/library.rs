@@ -3,7 +3,8 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, AppContext as _, Context, EventEmitter, Font, Image, ImageFormat,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Point, Render,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, TextAlign, Window, div,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    TextAlign, Window, div,
     img, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
@@ -32,6 +33,7 @@ pub enum TrackTableEvent {
     Artist(SearchArtist),
     Album(SearchAlbum),
     Unlike(Track),
+    Download(Track),
     Playlist(UserPlaylist),
 }
 
@@ -842,7 +844,13 @@ impl ListDelegate for PlaylistListDelegate {
             UserPlaylistId::Artist { .. } => "艺人".to_owned(),
             UserPlaylistId::Created { .. } if mixed => "歌单 · 我创建的".to_owned(),
             UserPlaylistId::Created { .. } => format!("我创建的 · {} 首", playlist.track_count),
-            UserPlaylistId::Liked if mixed => format!("歌单 · {} 首", playlist.track_count),
+            UserPlaylistId::Liked if mixed => {
+                if playlist.track_count > 0 {
+                    format!("歌单 · {} 首", playlist.track_count)
+                } else {
+                    "歌单 · 资料库".to_owned()
+                }
+            }
             UserPlaylistId::Liked => format!("{} 首", playlist.track_count),
             _ => {
                 let kind = if matches!(playlist.id, UserPlaylistId::Album { .. }) {
@@ -1040,6 +1048,7 @@ pub fn playlist_cover(
         return img(cached_image_source(url, size, scale_factor))
             .size(size)
             .flex_shrink_0()
+            .object_fit(gpui::ObjectFit::Cover)
             .rounded(radius)
             .into_any_element();
     }
@@ -1063,6 +1072,27 @@ pub fn playlist_cover(
             size * 0.38,
         ))
         .into_any_element()
+}
+
+/// 与 [`playlist_cover`] 相同，但仅对顶部两角应用圆角（用于 Apple Music「为您精选」高卡片封面，
+/// 因为 GPUI 的 `overflow_hidden` 仅按矩形裁切，子元素必须显式声明自身圆角）。
+pub fn playlist_cover_top_rounded(
+    playlist: &UserPlaylist,
+    size: Pixels,
+    top_radius: Pixels,
+    scale_factor: f32,
+    cx: &App,
+) -> AnyElement {
+    if let Some(url) = playlist.cover_url.clone() {
+        return img(cached_image_source(url, size, scale_factor))
+            .size(size)
+            .flex_shrink_0()
+            .object_fit(gpui::ObjectFit::Cover)
+            .rounded_tl(top_radius)
+            .rounded_tr(top_radius)
+            .into_any_element();
+    }
+    playlist_cover(playlist, size, px(0.), scale_factor, cx)
 }
 
 pub struct TrackTableDelegate {
@@ -1468,7 +1498,9 @@ impl TableDelegate for TrackTableDelegate {
             }
             "duration" => {
                 let group = format!("track-row-{row_ix}");
-                let sender = self.event_sender.clone();
+                let dl_sender = self.event_sender.clone();
+                let unlike_sender = self.event_sender.clone();
+                let dl_track = track.as_ref().clone();
                 let hover_background = cx.theme().muted;
                 let duration = format_duration(track.duration_seconds);
                 h_flex()
@@ -1477,13 +1509,39 @@ impl TableDelegate for TrackTableDelegate {
                     .w_full()
                     .h_full()
                     .justify_end()
+                    .items_center()
+                    .gap_1()
                     .text_right()
                     .text_color(cx.theme().muted_foreground)
+                    .child(
+                        div()
+                            .id(("download-track", row_ix))
+                            .size(px(26.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.)
+                            .group_hover(group.clone(), |style| style.opacity(1.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover_background))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = dl_sender.send(TrackTableEvent::Download(dl_track.clone()));
+                            })
+                            .child(media_icon_hsla(
+                                MediaIcon::Download,
+                                cx.theme().secondary_foreground,
+                                px(15.),
+                            )),
+                    )
                     .when(self.show_liked_actions, |cell| {
-                        cell.justify_between().child(
+                        cell.child(
                             div()
                                 .id(("unlike-track", row_ix))
-                                .size(px(28.))
+                                .size(px(26.))
                                 .flex_shrink_0()
                                 .rounded_full()
                                 .flex()
@@ -1496,13 +1554,13 @@ impl TableDelegate for TrackTableDelegate {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
-                                    let _ = sender
+                                    let _ = unlike_sender
                                         .send(TrackTableEvent::Unlike(track.as_ref().clone()));
                                 })
                                 .child(media_icon_hsla(
                                     MediaIcon::HeartFilled,
                                     cx.theme().danger,
-                                    px(16.),
+                                    px(15.),
                                 )),
                         )
                     })
@@ -1539,7 +1597,7 @@ impl TableDelegate for TrackTableDelegate {
 
 fn track_columns(available_width: Pixels) -> Vec<Column> {
     let compact = available_width < px(792.);
-    let flexible_width = available_width - px(48. + 84.) - Scrollbar::width();
+    let flexible_width = available_width - px(48. + 112.) - Scrollbar::width();
     let title_width = if compact {
         flexible_width
     } else {
@@ -1565,8 +1623,8 @@ fn track_columns(available_width: Pixels) -> Vec<Column> {
     }
     columns.push(
         Column::new("duration", "时长")
-            .width(px(84.))
-            .min_width(px(72.))
+            .width(px(112.))
+            .min_width(px(96.))
             .text_right()
             .resizable(false)
             .movable(false),

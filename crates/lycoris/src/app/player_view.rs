@@ -47,6 +47,7 @@ pub(super) enum PlayerAction {
     Album(SearchAlbum),
     Artist(SearchArtist),
     ToggleLike,
+    DownloadCurrentTrack,
     Shuffle,
     Previous,
     TogglePlayback,
@@ -668,6 +669,22 @@ impl Render for PlayerControlsView {
                                             cx.emit(PlayerAction::ToggleLike)
                                         })),
                                 )
+                                .child(
+                                    Button::new("download-current-track")
+                                        .ghost()
+                                        .rounded(px(999.))
+                                        .size(px(30.))
+                                        .p_0()
+                                        .tooltip("下载当前歌曲（保存至 ~/Music/Lycoris）")
+                                        .child(media_icon_hsla(
+                                            MediaIcon::Download,
+                                            theme.secondary_foreground,
+                                            px(16.),
+                                        ))
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(PlayerAction::DownloadCurrentTrack)
+                                        })),
+                                )
                             }),
                     ),
             )
@@ -890,6 +907,13 @@ impl LyruneView {
                 {
                     self.browser
                         .update(cx, |browser, cx| browser.toggle_current_track_liked(cx));
+                }
+            }
+            PlayerAction::DownloadCurrentTrack => {
+                if let Some(track) = self.playback.read(cx).state.track().cloned() {
+                    self.browser.update(cx, |browser, cx| {
+                        browser.download_single_track(track, cx)
+                    });
                 }
             }
             PlayerAction::Shuffle => self.playback.update(cx, |playback, cx| {

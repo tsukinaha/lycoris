@@ -329,6 +329,8 @@ impl LyruneView {
                     }
                     BrowserEvent::CloseAccountMenu => this.account_menu_open = false,
                     BrowserEvent::Logout => this.logout(cx),
+                    BrowserEvent::Info(message) => this.notify_info(message.clone(), cx),
+                    BrowserEvent::Success(message) => this.notify_success(message.clone(), cx),
                     BrowserEvent::Error(message) => this.notify_error(message.clone(), cx),
                 }
                 cx.notify();
@@ -654,6 +656,15 @@ impl LyruneView {
                         .on_click(move |_, _, cx| cx.open_url(&url))
                 })
                 .autohide(true),
+            cx.theme().info,
+            cx.theme().info_foreground,
+            cx,
+        );
+    }
+
+    fn notify_info(&self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.notify_status(
+            Notification::new().message(message.into()),
             cx.theme().info,
             cx.theme().info_foreground,
             cx,

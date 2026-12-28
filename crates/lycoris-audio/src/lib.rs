@@ -1,6 +1,7 @@
 mod cache;
 mod player;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,8 +10,19 @@ use lycoris_api::{CredentialSession, DecryptKind, PlaybackOption, ProtocolClient
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub use cache::{AudioCache, audio_cache_limit_bytes, cache_key};
+pub use cache::{
+    AudioCache, audio_cache_limit_bytes, cache_key, default_download_dir, sanitize_filename,
+    track_download_path,
+};
 pub use player::{AudioPlayer, PreparedPlayback};
+
+#[derive(Clone, Debug)]
+pub struct DownloadedTrack {
+    pub path: PathBuf,
+    pub quality: Quality,
+    pub size_bytes: u64,
+    pub reused_existing: bool,
+}
 
 #[derive(Clone)]
 pub struct PlaybackLocation {
@@ -175,4 +187,126 @@ async fn prepare_option_with_fallback(
         }
         Err(error) => Err(error),
     }
+}
+
+/// 将指定 Apple Music 曲目按偏好音质纯 Rust 解密并保存为标准 `.m4a` 文件。
+/// 若目标文件已存在则直接复用；若音频缓存已有同音质完整文件则直接复制导出。
+#[allow(clippy::too_many_arguments)]
+pub async fn download_track(
+    audio_cache: &AudioCache,
+    client: &ProtocolClient,
+    credential: &CredentialSession,
+    track: &Track,
+    desired_quality: Quality,
+    dest_dir: &Path,
+    collection: Option<&str>,
+    track_number: Option<usize>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<DownloadedTrack> {
+    anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
+
+    // 若目标文件已存在（以偏好音质检查），直接跳过重复下载。
+    if let Some(expected_quality) = track.preferred_quality_from_metadata(desired_quality) {
+        let candidate_path =
+            track_download_path(dest_dir, collection, track_number, track, expected_quality);
+        if let Ok(meta) = std::fs::metadata(&candidate_path)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return Ok(DownloadedTrack {
+                path: candidate_path,
+                quality: expected_quality,
+                size_bytes: meta.len(),
+                reused_existing: true,
+            });
+        }
+        if let Some(size_bytes) = audio_cache
+            .copy_cached_to(track, expected_quality, &candidate_path, cancel)
+            .await?
+        {
+            return Ok(DownloadedTrack {
+                path: candidate_path,
+                quality: expected_quality,
+                size_bytes,
+                reused_existing: false,
+            });
+        }
+    }
+
+    let options = client.playback_options(credential, track).await?;
+    anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
+    let available: Vec<Quality> = options.iter().map(|opt| opt.quality).collect();
+    let candidates = Quality::fallback_order(&available, desired_quality);
+
+    let mut last_error = None;
+    for candidate in candidates {
+        anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
+        let Some(option) = options.iter().find(|opt| opt.quality == candidate) else {
+            continue;
+        };
+        let path = track_download_path(dest_dir, collection, track_number, track, option.quality);
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return Ok(DownloadedTrack {
+                path,
+                quality: option.quality,
+                size_bytes: meta.len(),
+                reused_existing: true,
+            });
+        }
+        match audio_cache
+            .download_hls_to_file(credential, track, option, &path, cancel)
+            .await
+        {
+            Ok(size_bytes) => {
+                return Ok(DownloadedTrack {
+                    path,
+                    quality: option.quality,
+                    size_bytes,
+                    reused_existing: false,
+                });
+            }
+            Err(fairplay_err)
+                if option.decrypt == DecryptKind::FairPlay && !cancel.is_cancelled() =>
+            {
+                let cenc_opt = match client
+                    .resolve_cenc_fallback(credential, track.adam_id())
+                    .await
+                {
+                    Ok(opt) => opt,
+                    Err(cenc_err) => {
+                        last_error = Some(cenc_err.context(format!(
+                            "FairPlay 失败（{fairplay_err:#}）且 CENC 回退不可用"
+                        )));
+                        continue;
+                    }
+                };
+                let cenc_path =
+                    track_download_path(dest_dir, collection, track_number, track, cenc_opt.quality);
+                match audio_cache
+                    .download_hls_to_file(credential, track, &cenc_opt, &cenc_path, cancel)
+                    .await
+                {
+                    Ok(size_bytes) => {
+                        return Ok(DownloadedTrack {
+                            path: cenc_path,
+                            quality: cenc_opt.quality,
+                            size_bytes,
+                            reused_existing: false,
+                        });
+                    }
+                    Err(err) => {
+                        last_error = Some(err.context("Widevine CENC 回退下载失败"));
+                    }
+                }
+            }
+            Err(err) => {
+                last_error = Some(err);
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Apple Music 未返回可下载的音源")))
 }

@@ -102,6 +102,7 @@ pub enum MediaIcon {
     Keyboard,
     Heart,
     HeartFilled,
+    Download,
     Volume,
     VolumeMuted,
 }
@@ -196,6 +197,9 @@ impl MediaIcon {
             }
             Self::HeartFilled => {
                 r#"<path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8l1.1 1.1L12 21l7.8-7.5 1.1-1.1a5.5 5.5 0 0 0-.1-7.8Z" fill="currentColor"/>"#
+            }
+            Self::Download => {
+                r#"<path d="M12 4v11m0 0-4-4m4 4 4-4"/><path d="M4 17v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1"/>"#
             }
             Self::Volume => {
                 r#"<path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/>"#
