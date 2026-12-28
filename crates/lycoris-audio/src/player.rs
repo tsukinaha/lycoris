@@ -47,15 +47,33 @@ impl PreparedPlayback {
 
     fn new(stream: PreparedStream, resume_at: Duration) -> Result<Self> {
         let seekable = stream.content_length.is_some();
+        let pump_error = stream.pump_error;
+        let init_probe_bytes = stream.init_probe_bytes;
+        let format_hint = stream.format_hint;
         let builder = Decoder::builder()
             .with_data(BufReader::new(stream.source))
-            .with_hint(stream.format_hint)
+            .with_hint(format_hint)
             .with_seekable(seekable);
         let mut decoder = match stream.content_length {
             Some(content_length) => builder.with_byte_len(content_length).build(),
             None => builder.build(),
         }
-        .context("无法解码歌曲音频流")?;
+        .map_err(|decode_err| {
+            if let Some(slot) = pump_error
+                && let Ok(guard) = slot.lock()
+                && let Some(real_err) = guard.as_ref()
+            {
+                return anyhow::anyhow!("音频流拉取/解密失败：{real_err}");
+            }
+            if matches!(decode_err, DecoderError::UnrecognizedFormat)
+                && let Some(init_bytes) = init_probe_bytes
+                && let Some(detail) = diagnose_symphonia_init(init_bytes, format_hint)
+            {
+                return anyhow::Error::new(decode_err)
+                    .context(format!("无法解码歌曲音频流（{detail}）"));
+            }
+            anyhow::Error::new(decode_err).context("无法解码歌曲音频流")
+        })?;
 
         let mut position_offset = Duration::ZERO;
         if !resume_at.is_zero() {
@@ -286,6 +304,43 @@ fn smooth_position(clock: &mut Option<SmoothClock>, raw: Duration, now: Instant)
     state.shown = Duration::from_secs_f32(next.max(0.));
     state.shown_at = now;
     state.shown
+}
+
+/// 当 `rodio` 将 `symphonia::Error::Unsupported(_)` 折叠为泛化的 `UnrecognizedFormat` 时，
+/// 使用 symphonia 直接探针 init 段以提取真实的不支持原因（例如 `isomp4:` / `aac:` / `alac:`）。
+fn diagnose_symphonia_init(init_bytes: Vec<u8>, format_hint: &str) -> Option<String> {
+    use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let mut hint = Hint::new();
+    hint.with_extension(format_hint);
+    let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(init_bytes)), Default::default());
+    let probed = match symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    ) {
+        Ok(probed) => probed,
+        Err(err) => return Some(err.to_string()),
+    };
+    let Some(track) = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+    else {
+        return Some("init 段中无受支持的音频轨道".to_owned());
+    };
+    if let Err(err) = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+    {
+        return Some(err.to_string());
+    }
+    None
 }
 
 #[cfg(test)]

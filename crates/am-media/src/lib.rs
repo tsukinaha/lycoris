@@ -45,11 +45,14 @@ pub struct DecryptStats {
 /// 2. rebuild the container into a fresh buffer:
 ///    - `moov`: restore the `enca` sample entry to its clear format (drop
 ///      `sinf`, rename to the `frma` data format e.g. `alac`); when stsd
-///      has two same-type entries keep only the first; drop `sbgp`/`sgpd`
-///      with grouping type `seam`/`seig`; drop moov-level `pssh`;
+///      has multiple same-codec entries deduplicate to 1 and normalize
+///      `trex.default_sample_description_index` to 1 (required by Symphonia's
+///      `isomp4` demuxer, which rejects `stsd` with `entry_count > 1`); drop
+///      `sbgp`/`sgpd` with grouping type `seam`/`seig`; drop moov-level `pssh`;
 ///    - each `moof`: drop `senc` (incl. uuid-wrapped), `saiz`, `saio`,
-///      `sbgp`(seam|seig), `pssh`; re-encode `traf` with `trun.data_offset`
-///      adjusted by the bytes removed;
+///      `sbgp`(seam|seig), `pssh`; normalize `tfhd.sample_description_index`
+///      to 1; re-encode `traf` with `trun.data_offset` adjusted by the bytes
+///      removed;
 ///    - drop top-level `pssh`.
 ///
 /// The rewrite replaces the buffer wholesale — no offset arithmetic on a
@@ -352,6 +355,18 @@ fn reencode_moov(
 ) -> Result<(), MediaError> {
     reencode_box(data, moov, "moov", out, &mut |buf, c| match &c.kind {
         k if *k == btype("pssh") => Ok(ChildAction::Drop),
+        k if *k == btype("mvex") => {
+            let mut rebuilt = Vec::new();
+            reencode_box(buf, c, "mvex", &mut rebuilt, &mut |b2, c2| {
+                if c2.kind == btype("trex") {
+                    let patched = patch_trex_sample_desc_index(slice_of(b2, c2), track.track_id);
+                    Ok(ChildAction::Replace(patched))
+                } else {
+                    Ok(ChildAction::Keep)
+                }
+            })?;
+            Ok(ChildAction::Replace(rebuilt))
+        }
         k if *k == btype("trak") => {
             let mut rebuilt = Vec::new();
             reencode_box(buf, c, "trak", &mut rebuilt, &mut |b2, c2| {
@@ -413,14 +428,16 @@ fn reencode_stbl(
     Ok(out)
 }
 
-/// stsd: fullbox(4) + entry_count(4) + entries.  Restore every `enca` to its
+/// stsd: fullbox(4) + entry_count(4) + entries. Restore every `enca` to its
 /// clear format (rename + drop sinf).
 ///
-/// Entries are NOT deduplicated: fragments reference them by 1-based
-/// `sample_description_index` (Apple serves an "alternating" pair of
-/// identical entries — e.g. segment 1 uses index 1, segment 2 index 2), so
-/// dropping one breaks every fragment that references it (qtdemux: "New
-/// sample description id is out of bounds").
+/// Apple Music frequently serves two identical sample entries (e.g. `enca` +
+/// clear `mp4a`/`alac` or an alternating pair) so segments can switch
+/// encryption contexts via 1-based `sample_description_index`. Once decrypted,
+/// every entry has the same clear codec format; deduplicating them to 1 entry
+/// (while normalizing `trex`/`tfhd` `sample_description_index` to 1) satisfies
+/// Symphonia's `isomp4` demuxer (which rejects `stsd` with `n_entries > 1`)
+/// as well as GStreamer `qtdemux`, FFmpeg, and VLC.
 fn reencode_stsd(
     stbl_buf: &[u8],
     stsd: &RawBox,
@@ -440,6 +457,22 @@ fn reencode_stsd(
         };
         kept.push(restored);
     }
+    if kept.len() > 1 {
+        let first_kind = kept[0].get(4..8);
+        let all_same_kind = first_kind.is_some()
+            && kept.iter().all(|entry| entry.get(4..8) == first_kind);
+        if all_same_kind {
+            // Prefer the first entry carrying codec configuration child boxes
+            // (`esds` / `alac`, i.e. longer than the 36-byte AudioSampleEntry header).
+            let best_idx = kept
+                .iter()
+                .position(|entry| entry.len() > 36)
+                .unwrap_or(0);
+            let chosen = kept.swap_remove(best_idx);
+            kept.clear();
+            kept.push(chosen);
+        }
+    }
     let new_count = kept.len() as u32;
     /* stsd = header(8) + fullbox ver/flags(4) + entry_count(4) + entries */
     let payload: usize = 16 + kept.iter().map(|v| v.len()).sum::<usize>();
@@ -452,6 +485,45 @@ fn reencode_stsd(
         v.extend_from_slice(&k);
     }
     Ok(v)
+}
+
+/// Normalize `trex.default_sample_description_index` to 1 for the decrypted
+/// track so it matches the deduplicated single-entry `stsd`.
+fn patch_trex_sample_desc_index(raw: &[u8], track_id: u32) -> Vec<u8> {
+    let mut out = raw.to_vec();
+    // trex: header(8) | ver/flags(4) | track_ID(4) | default_sample_description_index(4) | ...
+    if out.len() >= 20 {
+        let tid = u32::from_be_bytes(out[12..16].try_into().unwrap());
+        let sdi = u32::from_be_bytes(out[16..20].try_into().unwrap());
+        if tid == track_id && sdi > 1 {
+            out[16..20].copy_from_slice(&1u32.to_be_bytes());
+        }
+    }
+    out
+}
+
+/// Normalize `tfhd.sample_description_index` to 1 in place (exact same byte
+/// length, so `trun.data_offset` is unaffected).
+fn patch_tfhd_sample_desc_index(mut tfhd: Vec<u8>) -> Vec<u8> {
+    // tfhd: header(8) | ver(1) flags(3) | track_ID(4) | [base_data_offset(8)] | [sample_description_index(4)]
+    if tfhd.len() < 16 {
+        return tfhd;
+    }
+    let flags = ((tfhd[9] as u32) << 16) | ((tfhd[10] as u32) << 8) | tfhd[11] as u32;
+    if flags & 0x2 == 0 {
+        return tfhd;
+    }
+    let mut pos = 16;
+    if flags & 0x1 != 0 {
+        pos += 8;
+    }
+    if tfhd.len() >= pos + 4 {
+        let sdi = u32::from_be_bytes(tfhd[pos..pos + 4].try_into().unwrap());
+        if sdi > 1 {
+            tfhd[pos..pos + 4].copy_from_slice(&1u32.to_be_bytes());
+        }
+    }
+    tfhd
 }
 
 /// enca entry → clear entry: drop `sinf`, rename to the `frma` data format.
@@ -517,7 +589,11 @@ fn reencode_moof(data: &[u8], moof: &RawBox, out: &mut Vec<u8>) -> Result<(), Me
                 if drop {
                     drop_before_data += t.len;
                 } else {
-                    kept_children.push(slice_of(traf_buf, t).to_vec());
+                    let mut child = slice_of(traf_buf, t).to_vec();
+                    if t.kind == btype("tfhd") {
+                        child = patch_tfhd_sample_desc_index(child);
+                    }
+                    kept_children.push(child);
                 }
             }
             if drop_before_data > 0 {
@@ -617,8 +693,17 @@ pub fn cache_paths(cache_dir: &Path, adam_id: &str, codec: &str) -> (PathBuf, Pa
 /// a ~300ms handshake per request (live-measured: second request on a
 /// kept-alive connection is 4× faster). `ureq::Agent` is internally
 /// synchronized and safe to share across the download window threads.
-static AGENT: std::sync::LazyLock<ureq::Agent> =
-    std::sync::LazyLock::new(|| ureq::AgentBuilder::new().user_agent("Music/5.0.2").build());
+static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+    let mut builder = ureq::AgentBuilder::new()
+        .resolver(am_auth::https::ResilientResolver)
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .user_agent("Music/5.0.2");
+    if let Some(proxy) = am_auth::https::env_proxy() {
+        builder = builder.proxy(proxy);
+    }
+    builder.build()
+});
 
 /// The shared keep-alive agent (for range requests against the same CDN).
 pub fn http_agent() -> &'static ureq::Agent {
@@ -1127,11 +1212,11 @@ mod tests {
     }
 
     #[test]
-    fn double_stsd_entry_both_kept() {
-        // stsd with enca + alac pair: rewrite restores the enca and keeps
-        // BOTH entries — fragments reference entries by 1-based index, so
-        // dropping the second would break fragments that use index 2
-        // (real Apple playlists alternate: seg1→1, seg2→2).
+    fn double_stsd_entry_deduped_and_indices_normalized() {
+        // stsd with enca + alac pair: rewrite restores the enca, deduplicates
+        // identical clear entries down to 1 (required by Symphonia's isomp4
+        // demuxer), and normalizes trex/tfhd sample_description_index 2 → 1 so
+        // strict demuxers (qtdemux/FFmpeg/VLC) remain valid too.
         let tmpl = zero_key_template();
 
         let ftyp = box32("ftyp", b"isom\x00\x00\x02\x00isomiso2");
@@ -1163,18 +1248,44 @@ mod tests {
         tkhd_body.extend_from_slice(&[0; 56]);
         let tkhd = box32("tkhd", &tkhd_body);
         let trak = box32("trak", &[tkhd, mdia].concat());
-        let moov = box32("moov", &trak);
-        let mut file = [ftyp, moov].concat();
+
+        let mut trex_payload = Vec::new();
+        trex_payload.extend_from_slice(&1u32.to_be_bytes()); // track_id
+        trex_payload.extend_from_slice(&2u32.to_be_bytes()); // default_sample_description_index = 2
+        trex_payload.extend_from_slice(&1024u32.to_be_bytes());
+        trex_payload.extend_from_slice(&0u32.to_be_bytes());
+        trex_payload.extend_from_slice(&0u32.to_be_bytes());
+        let mvex = box32("mvex", &full_box("trex", 0, 0, &trex_payload));
+        let moov = box32("moov", &[trak, mvex].concat());
+
+        // Fragment whose tfhd references sample_description_index = 2.
+        let mut tfhd_payload = Vec::new();
+        tfhd_payload.extend_from_slice(&1u32.to_be_bytes()); // track_id
+        tfhd_payload.extend_from_slice(&2u32.to_be_bytes()); // sample_description_index = 2
+        let tfhd = full_box("tfhd", 0, 0x02_0002, &tfhd_payload);
+        let trun = full_box("trun", 0, 0, &0u32.to_be_bytes());
+        let traf = box32("traf", &[tfhd, trun].concat());
+        let mfhd = full_box("mfhd", 0, 0, &1u32.to_be_bytes());
+        let moof = box32("moof", &[mfhd, traf].concat());
+        let mdat = box32("mdat", &[]);
+
+        let mut file = [ftyp, moov, moof, mdat].concat();
 
         let stats = decrypt_file(&mut file, &tmpl).unwrap();
         assert_eq!(stats.samples, 0);
 
-        // Both entries kept (index-referenced by fragments); the enca is
-        // restored to alac.
         let stsd_pos = find_box_pos(&file, b"stsd").expect("stsd present");
         let count = u32::from_be_bytes(file[stsd_pos + 12..stsd_pos + 16].try_into().unwrap());
-        assert_eq!(count, 2);
+        assert_eq!(count, 1, "dual stsd entries deduplicated to 1 for Symphonia");
         assert!(!file.windows(4).any(|w| w == b"enca"), "enca renamed");
+
+        let trex_pos = find_box_pos(&file, b"trex").expect("trex present");
+        let trex_sdi = u32::from_be_bytes(file[trex_pos + 16..trex_pos + 20].try_into().unwrap());
+        assert_eq!(trex_sdi, 1, "trex default_sample_description_index normalized");
+
+        let tfhd_pos = find_box_pos(&file, b"tfhd").expect("tfhd present");
+        let tfhd_sdi = u32::from_be_bytes(file[tfhd_pos + 16..tfhd_pos + 20].try_into().unwrap());
+        assert_eq!(tfhd_sdi, 1, "tfhd sample_description_index normalized");
     }
 
     fn find_box_pos(hay: &[u8], name: &[u8]) -> Option<usize> {

@@ -442,10 +442,12 @@ impl ProtocolClient {
 
             match &playlist.id {
                 UserPlaylistId::Liked => {
-                    let json = client.catalog_get_json_blocking(
-                        &credential,
-                        &format!("/v1/me/library/songs?limit={limit}&offset={offset}"),
-                    )?;
+                    let path = if offset == 0 {
+                        format!("/v1/me/library/songs?limit={limit}")
+                    } else {
+                        format!("/v1/me/library/songs?limit={limit}&offset={offset}")
+                    };
+                    let json = client.catalog_get_json_blocking(&credential, &path)?;
                     let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
                     if total > 0 {
                         resolved_playlist.track_count = total;
@@ -459,10 +461,12 @@ impl ProtocolClient {
                     })
                 }
                 UserPlaylistId::Daily => {
-                    let json = client.catalog_get_json_blocking(
-                        &credential,
-                        &format!("/v1/me/recent/played/tracks?limit={limit}&offset={offset}"),
-                    )?;
+                    let path = if offset == 0 {
+                        format!("/v1/me/recent/played/tracks?limit={limit}")
+                    } else {
+                        format!("/v1/me/recent/played/tracks?limit={limit}&offset={offset}")
+                    };
+                    let json = client.catalog_get_json_blocking(&credential, &path)?;
                     let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
                     let resolved_total = total.max(tracks.len() as u64);
                     resolved_playlist.track_count = resolved_total;
@@ -475,10 +479,12 @@ impl ProtocolClient {
                     })
                 }
                 UserPlaylistId::Created { id } => {
-                    let json = client.catalog_get_json_blocking(
-                        &credential,
-                        &format!("/v1/me/library/playlists/{id}/tracks?limit={limit}&offset={offset}"),
-                    )?;
+                    let path = if offset == 0 {
+                        format!("/v1/me/library/playlists/{id}/tracks?limit={limit}")
+                    } else {
+                        format!("/v1/me/library/playlists/{id}/tracks?limit={limit}&offset={offset}")
+                    };
+                    let json = client.catalog_get_json_blocking(&credential, &path)?;
                     let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
                     if total > 0 {
                         resolved_playlist.track_count = total;
@@ -493,12 +499,23 @@ impl ProtocolClient {
                 }
                 UserPlaylistId::Favorite { id } | UserPlaylistId::Recommended { id } => {
                     let is_library = id.starts_with("p.");
-                    let path = if is_library {
-                        format!("/v1/me/library/playlists/{id}/tracks?limit={limit}&offset={offset}")
-                    } else {
-                        format!(
-                            "/v1/catalog/{sf}/playlists/{id}/tracks?limit={limit}&offset={offset}&include=artists,albums"
-                        )
+                    let path = match (is_library, offset == 0) {
+                        (true, true) => {
+                            format!("/v1/me/library/playlists/{id}/tracks?limit={limit}")
+                        }
+                        (true, false) => {
+                            format!("/v1/me/library/playlists/{id}/tracks?limit={limit}&offset={offset}")
+                        }
+                        (false, true) => {
+                            format!(
+                                "/v1/catalog/{sf}/playlists/{id}/tracks?limit={limit}&include=artists,albums"
+                            )
+                        }
+                        (false, false) => {
+                            format!(
+                                "/v1/catalog/{sf}/playlists/{id}/tracks?limit={limit}&offset={offset}&include=artists,albums"
+                            )
+                        }
                     };
                     let json = client.catalog_get_json_blocking(&credential, &path)?;
                     let (tracks, total, has_more, next_offset) = parse_track_page(&json, offset);
@@ -515,41 +532,137 @@ impl ProtocolClient {
                 }
                 UserPlaylistId::Album { mid } => {
                     let is_library = mid.starts_with("l.");
+                    let mut embedded_tracks: Option<(Vec<Track>, u64, bool, u64)> = None;
+                    let mut catalog_album_id: Option<String> = None;
+
                     if offset == 0 {
-                        let meta_path = if is_library {
-                            format!("/v1/me/library/albums/{mid}")
+                        let meta_result = if is_library {
+                            client
+                                .catalog_get_json_blocking(
+                                    &credential,
+                                    &format!("/v1/me/library/albums/{mid}?include=tracks,catalog"),
+                                )
+                                .or_else(|_| {
+                                    client.catalog_get_json_blocking(
+                                        &credential,
+                                        &format!("/v1/me/library/albums/{mid}?include=tracks"),
+                                    )
+                                })
                         } else {
-                            format!("/v1/catalog/{sf}/albums/{mid}?include=artists")
+                            client.catalog_get_json_blocking(
+                                &credential,
+                                &format!("/v1/catalog/{sf}/albums/{mid}?include=artists,tracks"),
+                            )
                         };
-                        if let Ok(meta) = client.catalog_get_json_blocking(&credential, &meta_path)
+                        if let Ok(meta) = meta_result
                             && let Some(entry) =
                                 meta.get("data").and_then(Value::as_array).and_then(|a| a.first())
-                            && let Some(attrs) = entry.get("attributes")
                         {
-                            if let Some(name) = attrs.get("name").and_then(Value::as_str) {
-                                resolved_playlist.title = name.to_owned();
+                            if let Some(attrs) = entry.get("attributes") {
+                                if let Some(name) = attrs.get("name").and_then(Value::as_str) {
+                                    resolved_playlist.title = name.to_owned();
+                                }
+                                if let Some(artist) = attrs.get("artistName").and_then(Value::as_str)
+                                {
+                                    resolved_playlist.owner = artist.to_owned();
+                                }
+                                if let Some(cover) = extract_artwork_url(attrs, 600) {
+                                    resolved_playlist.cover_url = Some(cover);
+                                }
+                                if let Some(tc) = attrs.get("trackCount").and_then(Value::as_u64) {
+                                    resolved_playlist.track_count = tc;
+                                }
                             }
-                            if let Some(artist) = attrs.get("artistName").and_then(Value::as_str) {
-                                resolved_playlist.owner = artist.to_owned();
-                            }
-                            if let Some(cover) = extract_artwork_url(attrs, 600) {
-                                resolved_playlist.cover_url = Some(cover);
-                            }
-                            if let Some(tc) = attrs.get("trackCount").and_then(Value::as_u64) {
-                                resolved_playlist.track_count = tc;
+                            if let Some(rels) = entry.get("relationships") {
+                                catalog_album_id = rels
+                                    .get("catalog")
+                                    .and_then(|c| c.get("data"))
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(|item| item.get("id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                if let Some(tracks_rel) = rels.get("tracks") {
+                                    let parsed = parse_track_page(tracks_rel, 0);
+                                    if !parsed.0.is_empty() {
+                                        embedded_tracks = Some(parsed);
+                                    }
+                                }
                             }
                         }
                     }
-                    let path = if is_library {
-                        format!("/v1/me/library/albums/{mid}/tracks?limit={limit}&offset={offset}")
+
+                    let (mut tracks, total, has_more, next_offset) = if let Some(page) =
+                        embedded_tracks
+                    {
+                        page
                     } else {
-                        format!(
-                            "/v1/catalog/{sf}/albums/{mid}/tracks?limit={limit}&offset={offset}&include=artists,albums"
-                        )
+                        let path = match (is_library, offset == 0) {
+                            (true, true) => {
+                                format!("/v1/me/library/albums/{mid}/tracks?limit={limit}")
+                            }
+                            (true, false) => {
+                                format!(
+                                    "/v1/me/library/albums/{mid}/tracks?limit={limit}&offset={offset}"
+                                )
+                            }
+                            (false, true) => {
+                                format!(
+                                    "/v1/catalog/{sf}/albums/{mid}/tracks?limit={limit}&include=artists,albums"
+                                )
+                            }
+                            (false, false) => {
+                                format!(
+                                    "/v1/catalog/{sf}/albums/{mid}/tracks?limit={limit}&offset={offset}&include=artists,albums"
+                                )
+                            }
+                        };
+                        match client.catalog_get_json_blocking(&credential, &path) {
+                            Ok(json) => parse_track_page(&json, offset),
+                            Err(primary_err) if is_library => {
+                                // 部分资料库专辑的 `/v1/me/library/albums/{id}/tracks` 会触发
+                                // Apple Music API 50000 内部错误；回退到关联目录专辑拉取曲目。
+                                let cat_id = catalog_album_id.or_else(|| {
+                                    client
+                                        .catalog_get_json_blocking(
+                                            &credential,
+                                            &format!("/v1/me/library/albums/{mid}/catalog"),
+                                        )
+                                        .ok()
+                                        .and_then(|json| {
+                                            json.get("data")?
+                                                .as_array()?
+                                                .first()?
+                                                .get("id")?
+                                                .as_str()
+                                                .map(str::to_owned)
+                                        })
+                                });
+                                if let Some(cat_id) = cat_id {
+                                    let fallback_path = if offset == 0 {
+                                        format!(
+                                            "/v1/catalog/{sf}/albums/{cat_id}/tracks?limit={limit}&include=artists,albums"
+                                        )
+                                    } else {
+                                        format!(
+                                            "/v1/catalog/{sf}/albums/{cat_id}/tracks?limit={limit}&offset={offset}&include=artists,albums"
+                                        )
+                                    };
+                                    let json = client
+                                        .catalog_get_json_blocking(&credential, &fallback_path)?;
+                                    parse_track_page(&json, offset)
+                                } else {
+                                    return Err(primary_err);
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
                     };
-                    let json = client.catalog_get_json_blocking(&credential, &path)?;
-                    let (mut tracks, total, has_more, next_offset) =
-                        parse_track_page(&json, offset);
+                    if total > 0 {
+                        resolved_playlist.track_count = total;
+                    } else if !tracks.is_empty() && resolved_playlist.track_count == 0 {
+                        resolved_playlist.track_count = tracks.len() as u64;
+                    }
                     for track in &mut tracks {
                         if track.album_mid.is_empty() {
                             track.album_mid = mid.clone();
@@ -558,10 +671,11 @@ impl ProtocolClient {
                             track.cover_url = resolved_playlist.cover_url.clone();
                         }
                     }
+                    let resolved_total = total.max(tracks.len() as u64);
                     Ok(PlaylistPage {
                         playlist: resolved_playlist,
                         tracks,
-                        total,
+                        total: resolved_total,
                         has_more,
                         next_offset,
                     })

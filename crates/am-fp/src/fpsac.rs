@@ -141,10 +141,18 @@ impl FpsClient {
             .decode(fps_cert_b64.trim())
             .map_err(|e| FpError::BadCert(format!("certificate is not base64: {e}")))?;
         kotone_container::select_leaf_cert(&cert_der, true).map_err(FpError::BadCert)?;
+        let mut builder = ureq::AgentBuilder::new()
+            .resolver(am_auth::https::ResilientResolver)
+            .timeout_connect(std::time::Duration::from_secs(15))
+            .timeout_read(std::time::Duration::from_secs(30))
+            .user_agent("am-fp/0.1");
+        if let Some(proxy) = am_auth::https::env_proxy() {
+            builder = builder.proxy(proxy);
+        }
         Ok(Self {
             cert_der,
             endpoint: FPSAC_URL.to_string(),
-            agent: ureq::AgentBuilder::new().user_agent("am-fp/0.1").build(),
+            agent: builder.build(),
             extra_headers: Vec::new(),
             guid: String::new(),
             signer: None,

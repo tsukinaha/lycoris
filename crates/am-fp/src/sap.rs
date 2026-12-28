@@ -212,8 +212,16 @@ pub enum SapError {
 impl SapClient {
     /// Client for the production endpoints.
     pub fn production(token: &str, dsid: &str, storefront: &str) -> Self {
+        let mut builder = ureq::AgentBuilder::new()
+            .resolver(am_auth::https::ResilientResolver)
+            .timeout_connect(std::time::Duration::from_secs(15))
+            .timeout_read(std::time::Duration::from_secs(30))
+            .user_agent("am-fp/0.1");
+        if let Some(proxy) = am_auth::https::env_proxy() {
+            builder = builder.proxy(proxy);
+        }
         Self {
-            agent: ureq::AgentBuilder::new().user_agent("am-fp/0.1").build(),
+            agent: builder.build(),
             setup_cert_url: "https://s.mzstatic.com/sap/setupCert.plist".into(),
             setup_url: "https://fpinit.itunes.apple.com/v1/signSapSetup/legacy".into(),
             token: token.into(),

@@ -304,7 +304,16 @@ impl Cdm {
             "isLibrary": false,
             "user-initiated": true,
         }))?;
-        let resp = ureq::post(LICENSE_URL)
+        let mut builder = ureq::AgentBuilder::new()
+            .resolver(am_auth::https::ResilientResolver)
+            .timeout_connect(std::time::Duration::from_secs(15))
+            .timeout_read(std::time::Duration::from_secs(30));
+        if let Some(proxy) = am_auth::https::env_proxy() {
+            builder = builder.proxy(proxy);
+        }
+        let resp = builder
+            .build()
+            .post(LICENSE_URL)
             .set("Content-Type", "application/json")
             .set("Authorization", &format!("Bearer {dev_token}"))
             .set("x-apple-music-user-token", music_token)

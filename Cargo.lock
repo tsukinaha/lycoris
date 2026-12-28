@@ -291,6 +291,7 @@ name = "am-media"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "am-auth",
  "am-wv",
  "base64 0.22.1",
  "cbc 0.1.2",

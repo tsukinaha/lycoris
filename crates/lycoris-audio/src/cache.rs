@@ -99,6 +99,8 @@ pub(crate) struct PreparedStream {
     pub(crate) format_hint: &'static str,
     pub(crate) content_length: Option<u64>,
     pub(crate) cancellation: Option<CancellationToken>,
+    pub(crate) pump_error: Option<Arc<Mutex<Option<String>>>>,
+    pub(crate) init_probe_bytes: Option<Vec<u8>>,
 }
 
 pub(crate) struct CachedAudioSource {
@@ -221,6 +223,8 @@ impl AudioCache {
             format_hint: "m4a",
             content_length: Some(size),
             cancellation: None,
+            pump_error: None,
+            init_probe_bytes: None,
         }))
     }
 
@@ -267,26 +271,68 @@ impl AudioCache {
             .context("DRM 密钥获取任务异常退出")??;
 
         let stream_cancel = cancel.child_token();
-        let (chunk_tx, chunk_rx) = mpsc::channel::<io::Result<Bytes>>(8);
-        let pump_cancel = stream_cancel.clone();
-        let pump_option = option.clone();
-        let pump_finished = Arc::new(AtomicBool::new(false));
-        let pump_finished_flag = pump_finished.clone();
 
-        // 在阻塞线程按序拉取并解密 init + 各 HLS 分片，实时推送至 StreamDownload。
-        tokio::task::spawn_blocking(move || {
-            let result = pump_hls_segments(&pump_option, &keys, &chunk_tx, &pump_cancel);
-            match result {
-                Ok(()) => {
-                    pump_finished_flag.store(true, Ordering::Release);
-                }
-                Err(error) => {
-                    if !pump_cancel.is_cancelled() {
-                        let _ = chunk_tx.blocking_send(Err(io::Error::other(error.to_string())));
+        // 同步完成 init 段与第 0 个媒体分片的拉取、重写与解密，再交给 StreamDownload。
+        // 这样既确保 Symphonia 启动探针时 ftyp+moov+首个 clear moof/mdat 已就绪，
+        // 也能把真实的下载/解密错误直接暴露给上层（及 FairPlay→CENC 自动回退），
+        // 不会因 0 字节流被 rodio 吞掉并误报“The format of the data has not been recognized”。
+        let bootstrap_option = option.clone();
+        let bootstrap_cancel = stream_cancel.clone();
+        let bootstrap = cancel
+            .run_until_cancelled(tokio::task::spawn_blocking(move || {
+                bootstrap_hls_stream(&bootstrap_option, keys, &bootstrap_cancel)
+            }))
+            .await
+            .ok_or_else(|| anyhow!("音源准备已取消"))?
+            .context("初始化 HLS 解密流任务异常退出")??;
+
+        let initial_bytes = (bootstrap.init_clear.len() + bootstrap.first_segment.len()) as u64;
+        let has_remaining = bootstrap.remaining_start < option.media.segments.len();
+        let init_probe_bytes = bootstrap.init_clear.clone();
+
+        let (chunk_tx, chunk_rx) = mpsc::channel::<io::Result<Bytes>>(12);
+        let pump_finished = Arc::new(AtomicBool::new(!has_remaining));
+        let pump_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let _ = chunk_tx.try_send(Ok(Bytes::from(bootstrap.init_clear)));
+        if !bootstrap.first_segment.is_empty() {
+            let _ = chunk_tx.try_send(Ok(Bytes::from(bootstrap.first_segment)));
+        }
+
+        if has_remaining {
+            let pump_cancel = stream_cancel.clone();
+            let pump_option = option.clone();
+            let pump_finished_flag = pump_finished.clone();
+            let pump_error_slot = pump_error.clone();
+            let state = bootstrap.state;
+            let remaining_start = bootstrap.remaining_start;
+
+            tokio::task::spawn_blocking(move || {
+                let result = pump_remaining_segments(
+                    &pump_option,
+                    &state,
+                    remaining_start,
+                    &chunk_tx,
+                    &pump_cancel,
+                );
+                match result {
+                    Ok(()) => {
+                        pump_finished_flag.store(true, Ordering::Release);
+                    }
+                    Err(error) => {
+                        if !pump_cancel.is_cancelled() {
+                            let message = format!("{error:#}");
+                            if let Ok(mut guard) = pump_error_slot.lock() {
+                                *guard = Some(message.clone());
+                            }
+                            let _ = chunk_tx.blocking_send(Err(io::Error::other(message)));
+                        }
                     }
                 }
-            }
-        });
+            });
+        } else {
+            drop(chunk_tx);
+        }
 
         let final_path = self.entry_path(&key);
         let temp_path = self.temp_path(&key);
@@ -305,7 +351,8 @@ impl AudioCache {
             cancel: stream_cancel.clone(),
         };
 
-        let settings = Settings::default().prefetch_bytes(PREFETCH_BYTES);
+        let prefetch = initial_bytes.clamp(4 * 1024, PREFETCH_BYTES);
+        let settings = Settings::default().prefetch_bytes(prefetch);
         let stream_download = StreamDownload::from_stream(source, storage, settings)
             .await
             .map_err(|e| anyhow!("无法启动 Apple Music 流式解码管道：{e}"))?;
@@ -320,6 +367,8 @@ impl AudioCache {
             format_hint: "m4a",
             content_length: None,
             cancellation: Some(stream_cancel),
+            pump_error: Some(pump_error),
+            init_probe_bytes: Some(init_probe_bytes),
         })
     }
 
@@ -428,13 +477,104 @@ fn trimmed_mp4_len(buf: &[u8]) -> usize {
     off
 }
 
-/// 顺序拉取 init 段与全部 HLS 字节范围分片，解密并推送至流通道。
-fn pump_hls_segments(
+enum StreamDecryptState {
+    Clear,
+    FairPlay {
+        trex: am_media::mp4::TrexDefaults,
+        track_id: u32,
+        per_track: am_fp::ContentKey,
+        prefetch: Option<am_fp::ContentKey>,
+    },
+    Cenc {
+        trex: am_media::mp4::TrexDefaults,
+        track_id: u32,
+        key: [u8; 16],
+    },
+}
+
+struct BootstrappedHls {
+    init_clear: Vec<u8>,
+    first_segment: Vec<u8>,
+    remaining_start: usize,
+    state: StreamDecryptState,
+}
+
+fn fetch_range_with_retry(url: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+    match am_media::http_get_range(url, start, end_inclusive) {
+        Ok(bytes) => Ok(bytes),
+        Err(first_err) => {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            am_media::http_get_range(url, start, end_inclusive)
+                .map_err(|e| anyhow!("{e}（首次失败：{first_err}）"))
+        }
+    }
+}
+
+fn decrypt_one_segment(
     option: &PlaybackOption,
-    keys: &TrackKeys,
-    tx: &mpsc::Sender<io::Result<Bytes>>,
+    state: &StreamDecryptState,
+    idx: usize,
+    seg: &hls::Segment,
+) -> Result<Vec<u8>> {
+    let start = seg.byterange.start.unwrap_or(0);
+    let end = start + seg.byterange.len.saturating_sub(1);
+    let mut raw = fetch_range_with_retry(&option.file_url, start, end)
+        .with_context(|| format!("下载第 {idx} 个分片失败"))?;
+
+    match state {
+        StreamDecryptState::Clear => {
+            let valid = trimmed_mp4_len(&raw);
+            raw.truncate(valid);
+            Ok(raw)
+        }
+        StreamDecryptState::FairPlay {
+            trex,
+            track_id,
+            per_track,
+            prefetch,
+        } => {
+            let source = hls::fairplay_key_source(seg);
+            if source != hls::FairPlayKeySource::Clear {
+                let key = match source {
+                    hls::FairPlayKeySource::Prefetch => prefetch.as_ref().unwrap_or(per_track),
+                    hls::FairPlayKeySource::PerTrack => per_track,
+                    hls::FairPlayKeySource::Clear => unreachable!(),
+                };
+                am_media::decrypt_fragment_fairplay(&mut raw, &key.bytes, &key.iv, trex, *track_id)
+                    .map_err(|e| anyhow!("FairPlay 解密第 {idx} 个分片失败：{e}"))?;
+            }
+            let valid = trimmed_mp4_len(&raw);
+            raw.truncate(valid);
+            Ok(raw)
+        }
+        StreamDecryptState::Cenc {
+            trex,
+            track_id,
+            key,
+        } => {
+            if seg.encryption == hls::SegmentEncryption::Clear {
+                let valid = trimmed_mp4_len(&raw);
+                raw.truncate(valid);
+                return Ok(raw);
+            }
+            let aligned = am_media::aligned_fragment_run(&raw)
+                .ok_or_else(|| anyhow!("第 {idx} 个 CENC 分片不含完整 moof 盒子"))?;
+            let offset = aligned.as_ptr() as usize - raw.as_ptr() as usize;
+            let aligned_len = aligned.len();
+            let fragment = &mut raw[offset..offset + aligned_len];
+            am_media::decrypt_fragment_cenc(fragment, key, trex, *track_id)
+                .map_err(|e| anyhow!("CENC 解密第 {idx} 个分片失败：{e}"))?;
+            let valid = trimmed_mp4_len(fragment);
+            Ok(fragment[..valid].to_vec())
+        }
+    }
+}
+
+fn bootstrap_hls_stream(
+    option: &PlaybackOption,
+    keys: TrackKeys,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<BootstrappedHls> {
     let media = &option.media;
     let init_br = media
         .init_byterange
@@ -442,97 +582,82 @@ fn pump_hls_segments(
     let init_start = init_br.start.unwrap_or(0);
     let init_end = init_start + init_br.len.saturating_sub(1);
 
-    if cancel.is_cancelled() {
-        return Ok(());
-    }
+    anyhow::ensure!(!cancel.is_cancelled(), "音源准备已取消");
 
-    let init_raw = am_media::http_get_range(&option.file_url, init_start, init_end)
-        .map_err(|e| anyhow!("下载 init 段失败：{e}"))?;
-    let init_clear = am_media::rewrite_init_segment(&init_raw)
-        .map_err(|e| anyhow!("重写 init 段失败：{e}"))?;
+    let init_raw = fetch_range_with_retry(&option.file_url, init_start, init_end)
+        .context("下载 init 段失败")?;
 
-    match (option.decrypt, keys) {
-        (
-            DecryptKind::FairPlay,
-            TrackKeys::FairPlay {
-                per_track,
-                prefetch,
-            },
-        ) => {
-            let (trex, track_id, _) = am_media::init_stream_context(&init_raw)
-                .map_err(|e| anyhow!("解析 FairPlay init 上下文失败：{e}"))?;
-            if tx.blocking_send(Ok(Bytes::from(init_clear))).is_err() {
-                return Ok(());
-            }
-            for (idx, seg) in media.segments.iter().enumerate() {
-                if cancel.is_cancelled() {
-                    return Ok(());
-                }
-                let start = seg.byterange.start.unwrap_or(0);
-                let end = start + seg.byterange.len.saturating_sub(1);
-                let mut raw = am_media::http_get_range(&option.file_url, start, end)
-                    .map_err(|e| anyhow!("下载第 {idx} 个分片失败：{e}"))?;
-                let source = hls::fairplay_key_source(seg);
-                if source != hls::FairPlayKeySource::Clear {
-                    let key = match source {
-                        hls::FairPlayKeySource::Prefetch => prefetch.as_ref().unwrap_or(per_track),
-                        hls::FairPlayKeySource::PerTrack => per_track,
-                        hls::FairPlayKeySource::Clear => unreachable!(),
-                    };
-                    am_media::decrypt_fragment_fairplay(
-                        &mut raw,
-                        &key.bytes,
-                        &key.iv,
-                        &trex,
+    let (init_clear, state) = match am_media::rewrite_init_segment(&init_raw) {
+        Ok(clear) => {
+            let state = match (option.decrypt, keys) {
+                (
+                    DecryptKind::FairPlay,
+                    TrackKeys::FairPlay {
+                        per_track,
+                        prefetch,
+                    },
+                ) => {
+                    let (trex, track_id, _) = am_media::init_stream_context(&init_raw)
+                        .map_err(|e| anyhow!("解析 FairPlay init 上下文失败：{e}"))?;
+                    StreamDecryptState::FairPlay {
+                        trex,
                         track_id,
-                    )
-                    .map_err(|e| anyhow!("FairPlay 解密第 {idx} 个分片失败：{e}"))?;
-                }
-                let valid = trimmed_mp4_len(&raw);
-                raw.truncate(valid);
-                if !raw.is_empty() && tx.blocking_send(Ok(Bytes::from(raw))).is_err() {
-                    return Ok(());
-                }
-            }
-            Ok(())
-        }
-        (DecryptKind::Cenc, TrackKeys::Cenc { key }) => {
-            let (trex, track_id) = am_media::init_stream_context_cenc(&init_raw)
-                .map_err(|e| anyhow!("解析 CENC init 上下文失败：{e}"))?;
-            if tx.blocking_send(Ok(Bytes::from(init_clear))).is_err() {
-                return Ok(());
-            }
-            for (idx, seg) in media.segments.iter().enumerate() {
-                if cancel.is_cancelled() {
-                    return Ok(());
-                }
-                let start = seg.byterange.start.unwrap_or(0);
-                let end = start + seg.byterange.len.saturating_sub(1);
-                let mut raw = am_media::http_get_range(&option.file_url, start, end)
-                    .map_err(|e| anyhow!("下载第 {idx} 个 CENC 分片失败：{e}"))?;
-                if seg.encryption == hls::SegmentEncryption::Clear {
-                    if !raw.is_empty() && tx.blocking_send(Ok(Bytes::from(raw))).is_err() {
-                        return Ok(());
+                        per_track,
+                        prefetch,
                     }
-                    continue;
                 }
-                let aligned = am_media::aligned_fragment_run(&raw)
-                    .ok_or_else(|| anyhow!("第 {idx} 个 CENC 分片不含完整 moof 盒子"))?;
-                let offset = aligned.as_ptr() as usize - raw.as_ptr() as usize;
-                let aligned_len = aligned.len();
-                let fragment = &mut raw[offset..offset + aligned_len];
-                am_media::decrypt_fragment_cenc(fragment, key, &trex, track_id)
-                    .map_err(|e| anyhow!("CENC 解密第 {idx} 个分片失败：{e}"))?;
-                let valid = trimmed_mp4_len(fragment);
-                let out = fragment[..valid].to_vec();
-                if !out.is_empty() && tx.blocking_send(Ok(Bytes::from(out))).is_err() {
-                    return Ok(());
+                (DecryptKind::Cenc, TrackKeys::Cenc { key }) => {
+                    let (trex, track_id) = am_media::init_stream_context_cenc(&init_raw)
+                        .map_err(|e| anyhow!("解析 CENC init 上下文失败：{e}"))?;
+                    StreamDecryptState::Cenc {
+                        trex,
+                        track_id,
+                        key,
+                    }
                 }
-            }
-            Ok(())
+                _ => bail!("解密方案与密钥类型不匹配"),
+            };
+            (clear, state)
         }
-        _ => bail!("解密方案与密钥类型不匹配"),
+        Err(am_media::MediaError::NotEncrypted) => (init_raw, StreamDecryptState::Clear),
+        Err(e) => bail!("重写 init 段失败：{e}"),
+    };
+
+    anyhow::ensure!(!cancel.is_cancelled(), "音源准备已取消");
+
+    let (first_segment, remaining_start) = if let Some(first) = media.segments.first() {
+        let seg0 = decrypt_one_segment(option, &state, 0, first)?;
+        (seg0, 1)
+    } else {
+        (Vec::new(), 0)
+    };
+
+    Ok(BootstrappedHls {
+        init_clear,
+        first_segment,
+        remaining_start,
+        state,
+    })
+}
+
+/// 顺序拉取并解密剩余 HLS 字节范围分片，实时推送至流通道。
+fn pump_remaining_segments(
+    option: &PlaybackOption,
+    state: &StreamDecryptState,
+    start_idx: usize,
+    tx: &mpsc::Sender<io::Result<Bytes>>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    for (idx, seg) in option.media.segments.iter().enumerate().skip(start_idx) {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let clear = decrypt_one_segment(option, state, idx, seg)?;
+        if !clear.is_empty() && tx.blocking_send(Ok(Bytes::from(clear))).is_err() {
+            return Ok(());
+        }
     }
+    Ok(())
 }
 
 struct ChannelByteSource {
