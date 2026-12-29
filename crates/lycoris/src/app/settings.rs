@@ -18,7 +18,8 @@ use gpui_component::{
 };
 use lycoris_api::Quality;
 use lycoris_audio::{
-    DownloadPathStyle, audio_cache_limit_bytes, default_download_dir, list_output_devices,
+    DownloadFormat, DownloadPathStyle, audio_cache_limit_bytes, default_download_dir,
+    list_output_devices,
 };
 
 use super::preferences::Preferences;
@@ -205,6 +206,7 @@ pub(super) enum SettingsAction {
     Quality(Quality),
     AudioOutputDevice(Option<String>),
     DownloadPathStyle(DownloadPathStyle),
+    DownloadFormat(DownloadFormat),
     DownloadDir(Option<String>),
     DownloadConcurrency(usize),
     DownloadIncludeTrackNumber(bool),
@@ -1199,6 +1201,14 @@ impl SettingsPage {
                     cx.emit(SettingsAction::DownloadPathStyle(style))
                 }))
         }));
+        let download_format = segments(cx).children(DownloadFormat::ALL.map(|format| {
+            segment(format.id(), settings.download_format == format, cx)
+                .debug_selector(move || format.id().into())
+                .sized_label(format.label(), TEXT_SM * scale.body)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SettingsAction::DownloadFormat(format))
+                }))
+        }));
         let concurrency = settings.download_concurrency.clamp(1, 4);
         let download_concurrency = segments(cx).children((1usize..=4).map(|count| {
             segment(format!("download-concurrency-{count}"), concurrency == count, cx)
@@ -1212,10 +1222,11 @@ impl SettingsPage {
         } else {
             ""
         };
+        let sample_ext = settings.download_format.extension();
         let sample_file = if settings.download_include_track_number {
-            "01 - 音乐.m4a"
+            format!("01 - 音乐.{sample_ext}")
         } else {
-            "音乐.m4a"
+            format!("音乐.{sample_ext}")
         };
         let sample_rel = match settings.download_path_style {
             DownloadPathStyle::ArtistAlbumNested => {
@@ -1225,10 +1236,16 @@ impl SettingsPage {
                 format!("歌手 - 专辑名/{sample_disc}{sample_file}")
             }
         };
-        let download_example = format!(
-            "保存至 {}/{sample_rel}",
-            settings.effective_download_dir().display()
-        );
+        let download_example = match settings.download_format {
+            DownloadFormat::M4a => format!(
+                "保存至 {}/{sample_rel}",
+                settings.effective_download_dir().display()
+            ),
+            DownloadFormat::Flac => format!(
+                "保存至 {}/{sample_rel}（ALAC 逐比特无损直转 FLAC，完整写入标签、高清封面与歌词）",
+                settings.effective_download_dir().display()
+            ),
+        };
         let toggle_row = |id: &'static str,
                           label: &'static str,
                           checked: bool,
@@ -1281,10 +1298,11 @@ impl SettingsPage {
                     ),
                 cx,
             ))
+            .child(field("目录结构", download_layout, cx))
             .child(
                 grid(if narrow { 1 } else { 2 })
                     .gap_4()
-                    .child(field("目录结构", download_layout, cx))
+                    .child(field("下载格式", download_format, cx))
                     .child(field("最大并发下载数", download_concurrency, cx)),
             )
             .child(hint(download_example, cx))
@@ -1306,7 +1324,7 @@ impl SettingsPage {
                     ))
                     .child(toggle_row(
                         "download-embed-lyrics",
-                        "内嵌歌词至音频标签 (©lyr)",
+                        "内嵌歌词至音频标签",
                         settings.download_embed_lyrics,
                         SettingsAction::DownloadEmbedLyrics,
                     ))
@@ -2009,6 +2027,16 @@ impl LyruneView {
                 }
                 self.preferences.update(cx, |preferences, cx| {
                     preferences.settings.download_path_style = *style;
+                    cx.notify();
+                });
+                self.preferences.read(cx).save();
+            }
+            SettingsAction::DownloadFormat(format) => {
+                if self.preferences.read(cx).settings.download_format == *format {
+                    return;
+                }
+                self.preferences.update(cx, |preferences, cx| {
+                    preferences.settings.download_format = *format;
                     cx.notify();
                 });
                 self.preferences.read(cx).save();

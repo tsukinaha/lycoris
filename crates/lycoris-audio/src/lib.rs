@@ -1,10 +1,13 @@
 mod cache;
 mod eac3;
+mod flac;
 mod metadata;
 mod player;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -16,9 +19,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub use cache::{
-    AudioCache, DownloadPathOptions, DownloadPathStyle, DownloadProgress, DownloadProgressCallback,
-    audio_cache_limit_bytes, cache_key, default_download_dir, sanitize_filename,
-    track_download_path, track_download_path_with_options,
+    AudioCache, DownloadFormat, DownloadPathOptions, DownloadPathStyle, DownloadPhase,
+    DownloadProgress, DownloadProgressCallback, audio_cache_limit_bytes, cache_key,
+    default_download_dir, sanitize_filename, track_download_path, track_download_path_with_options,
 };
 pub use player::{AudioPlayer, PreparedPlayback, list_output_devices};
 
@@ -270,6 +273,7 @@ pub async fn download_track_with_progress(
         DownloadOptions {
             path: DownloadPathOptions {
                 style: path_style,
+                format: DownloadFormat::M4a,
                 include_track_number: false,
                 disc_subfolder: false,
             },
@@ -355,6 +359,7 @@ pub async fn download_track_with_options(
     {
         if let Some(cb) = &on_progress {
             cb(DownloadProgress {
+                phase: DownloadPhase::Downloading,
                 completed_segments: 1,
                 total_segments: 1,
                 bytes_written: meta_fs.len(),
@@ -370,37 +375,68 @@ pub async fn download_track_with_options(
         });
     }
 
-    // 若音频缓存已有匹配音质的完整解密文件，直接复制到目标路径并写入元数据标签。
-    if let Some(expected_quality) = track.preferred_quality_from_metadata(desired_quality)
-        && let Some(raw_size) = audio_cache
+    let convert_to_flac = download_options.path.format == DownloadFormat::Flac;
+
+    // 若音频缓存已有匹配音质的完整解密文件：
+    // - M4A 模式：直接复制并写入 iTunes 标签；
+    // - FLAC 模式：零拷贝持有缓存租约，直接纯 Rust 转码至目标 `.flac` 并写入完整标签与封面。
+    if let Some(expected_quality) = track.preferred_quality_from_metadata(desired_quality) {
+        if convert_to_flac {
+            if let Some((cached_m4a, _lease)) = audio_cache
+                .lease_cached_path(track, expected_quality, cancel)
+                .await?
+            {
+                let size_bytes = finalize_flac_from_m4a(
+                    audio_cache,
+                    client,
+                    credential,
+                    track,
+                    &cached_m4a,
+                    &dest_path,
+                    &meta,
+                    download_options,
+                    on_progress.clone(),
+                    cancel,
+                )
+                .await?;
+                return Ok(DownloadedTrack {
+                    path: dest_path,
+                    quality: expected_quality,
+                    size_bytes,
+                    reused_existing: false,
+                });
+            }
+        } else if let Some(raw_size) = audio_cache
             .copy_cached_to(track, expected_quality, &dest_path, cancel)
             .await?
-    {
-        let size_bytes = embed_metadata_and_lyrics_best_effort(
-            audio_cache,
-            client,
-            credential,
-            track,
-            &dest_path,
-            &meta,
-            download_options,
-            cancel,
-            raw_size,
-        )
-        .await;
-        if let Some(cb) = &on_progress {
-            cb(DownloadProgress {
-                completed_segments: 1,
-                total_segments: 1,
-                bytes_written: size_bytes,
+        {
+            let size_bytes = embed_metadata_and_lyrics_best_effort(
+                audio_cache,
+                client,
+                credential,
+                track,
+                &dest_path,
+                &meta,
+                download_options,
+                cancel,
+                raw_size,
+            )
+            .await;
+            if let Some(cb) = &on_progress {
+                cb(DownloadProgress {
+                    phase: DownloadPhase::Downloading,
+                    completed_segments: 1,
+                    total_segments: 1,
+                    bytes_written: size_bytes,
+                });
+            }
+            return Ok(DownloadedTrack {
+                path: dest_path,
+                quality: expected_quality,
+                size_bytes,
+                reused_existing: false,
             });
         }
-        return Ok(DownloadedTrack {
-            path: dest_path,
-            quality: expected_quality,
-            size_bytes,
-            reused_existing: false,
-        });
     }
 
     let options = client.playback_options(credential, track).await?;
@@ -414,30 +450,52 @@ pub async fn download_track_with_options(
         let Some(option) = options.iter().find(|opt| opt.quality == candidate) else {
             continue;
         };
+        let temp_m4a_guard = convert_to_flac.then(|| TempFileGuard::new(temp_m4a_path(&dest_path)));
+        let download_target = temp_m4a_guard
+            .as_ref()
+            .map(|g| g.path.as_path())
+            .unwrap_or(dest_path.as_path());
+
         match audio_cache
             .download_hls_to_file(
                 credential,
                 track,
                 option,
-                &dest_path,
+                download_target,
                 on_progress.clone(),
                 cancel,
             )
             .await
         {
             Ok(raw_size) => {
-                let size_bytes = embed_metadata_and_lyrics_best_effort(
-                    audio_cache,
-                    client,
-                    credential,
-                    track,
-                    &dest_path,
-                    &meta,
-                    download_options,
-                    cancel,
-                    raw_size,
-                )
-                .await;
+                let size_bytes = if convert_to_flac {
+                    finalize_flac_from_m4a(
+                        audio_cache,
+                        client,
+                        credential,
+                        track,
+                        download_target,
+                        &dest_path,
+                        &meta,
+                        download_options,
+                        on_progress.clone(),
+                        cancel,
+                    )
+                    .await?
+                } else {
+                    embed_metadata_and_lyrics_best_effort(
+                        audio_cache,
+                        client,
+                        credential,
+                        track,
+                        &dest_path,
+                        &meta,
+                        download_options,
+                        cancel,
+                        raw_size,
+                    )
+                    .await
+                };
                 return Ok(DownloadedTrack {
                     path: dest_path,
                     quality: option.quality,
@@ -465,25 +523,41 @@ pub async fn download_track_with_options(
                         credential,
                         track,
                         &cenc_opt,
-                        &dest_path,
+                        download_target,
                         on_progress.clone(),
                         cancel,
                     )
                     .await
                 {
                     Ok(raw_size) => {
-                        let size_bytes = embed_metadata_and_lyrics_best_effort(
-                            audio_cache,
-                            client,
-                            credential,
-                            track,
-                            &dest_path,
-                            &meta,
-                            download_options,
-                            cancel,
-                            raw_size,
-                        )
-                        .await;
+                        let size_bytes = if convert_to_flac {
+                            finalize_flac_from_m4a(
+                                audio_cache,
+                                client,
+                                credential,
+                                track,
+                                download_target,
+                                &dest_path,
+                                &meta,
+                                download_options,
+                                on_progress.clone(),
+                                cancel,
+                            )
+                            .await?
+                        } else {
+                            embed_metadata_and_lyrics_best_effort(
+                                audio_cache,
+                                client,
+                                credential,
+                                track,
+                                &dest_path,
+                                &meta,
+                                download_options,
+                                cancel,
+                                raw_size,
+                            )
+                            .await
+                        };
                         return Ok(DownloadedTrack {
                             path: dest_path,
                             quality: cenc_opt.quality,
@@ -505,8 +579,31 @@ pub async fn download_track_with_options(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Apple Music 未返回可下载的音源")))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn embed_metadata_and_lyrics_best_effort(
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn temp_m4a_path(dest_flac_path: &Path) -> PathBuf {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let mut os = OsString::from(dest_flac_path.as_os_str());
+    os.push(format!(".{}.{seq}.src.m4a", std::process::id()));
+    PathBuf::from(os)
+}
+
+async fn fetch_cover_and_lyrics(
     audio_cache: &AudioCache,
     client: &ProtocolClient,
     credential: &CredentialSession,
@@ -515,10 +612,9 @@ async fn embed_metadata_and_lyrics_best_effort(
     meta: &DownloadMetadata,
     options: DownloadOptions,
     cancel: &CancellationToken,
-    fallback_size: u64,
-) -> u64 {
+) -> (Option<Arc<Vec<u8>>>, Option<String>) {
     if cancel.is_cancelled() {
-        return fallback_size;
+        return (None, None);
     }
     let cover = match meta.cover_url.as_deref() {
         Some(url) => audio_cache.fetch_cover_cached(url, cancel).await,
@@ -541,6 +637,9 @@ async fn embed_metadata_and_lyrics_best_effort(
         && let Some(lrc) = lrc_text.as_deref()
         && !lrc.is_empty()
     {
+        if let Some(parent) = dest_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let lrc_path = dest_path.with_extension("lrc");
         let _ = std::fs::write(lrc_path, lrc);
     }
@@ -548,6 +647,106 @@ async fn embed_metadata_and_lyrics_best_effort(
         .embed_lyrics
         .then(|| lrc_text.or(plain_lyrics))
         .flatten();
+    (cover, embedded_lyrics)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_flac_from_m4a(
+    audio_cache: &AudioCache,
+    client: &ProtocolClient,
+    credential: &CredentialSession,
+    track: &Track,
+    src_m4a_path: &Path,
+    dest_flac_path: &Path,
+    meta: &DownloadMetadata,
+    options: DownloadOptions,
+    on_progress: Option<DownloadProgressCallback>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<u64> {
+    anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
+    if let Some(cb) = &on_progress {
+        cb(DownloadProgress {
+            phase: DownloadPhase::TranscodingFlac,
+            completed_segments: 0,
+            total_segments: 1,
+            bytes_written: 0,
+        });
+    }
+    let (cover, embedded_lyrics) = fetch_cover_and_lyrics(
+        audio_cache,
+        client,
+        credential,
+        track,
+        dest_flac_path,
+        meta,
+        options,
+        cancel,
+    )
+    .await;
+    anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
+
+    let src = src_m4a_path.to_path_buf();
+    let dest = dest_flac_path.to_path_buf();
+    let tag_meta = meta.clone();
+    let worker_cancel = cancel.clone();
+    let progress_cb = on_progress.clone();
+    let size_bytes = tokio::task::spawn_blocking(move || {
+        let wrapped_progress = progress_cb.map(|cb| {
+            move |done: usize, total: usize, bytes: u64| {
+                cb(DownloadProgress {
+                    phase: DownloadPhase::TranscodingFlac,
+                    completed_segments: done,
+                    total_segments: total,
+                    bytes_written: bytes,
+                });
+            }
+        });
+        flac::transcode_m4a_to_flac(
+            &src,
+            &dest,
+            &tag_meta,
+            cover.as_ref().map(|b| b.as_slice()),
+            embedded_lyrics.as_deref(),
+            wrapped_progress
+                .as_ref()
+                .map(|f| f as &(dyn Fn(usize, usize, u64) + Send + Sync)),
+            &worker_cancel,
+        )
+    })
+    .await
+    .context("FLAC 转码任务异常退出")??;
+    Ok(size_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn embed_metadata_and_lyrics_best_effort(
+    audio_cache: &AudioCache,
+    client: &ProtocolClient,
+    credential: &CredentialSession,
+    track: &Track,
+    dest_path: &Path,
+    meta: &DownloadMetadata,
+    options: DownloadOptions,
+    cancel: &CancellationToken,
+    fallback_size: u64,
+) -> u64 {
+    if cancel.is_cancelled() {
+        return fallback_size;
+    }
+    let (cover, embedded_lyrics) = fetch_cover_and_lyrics(
+        audio_cache,
+        client,
+        credential,
+        track,
+        dest_path,
+        meta,
+        options,
+        cancel,
+    )
+    .await;
+    if cancel.is_cancelled() {
+        return fallback_size;
+    }
     let tag_path = dest_path.to_path_buf();
     let tag_meta = meta.clone();
     let _ = tokio::task::spawn_blocking(move || {

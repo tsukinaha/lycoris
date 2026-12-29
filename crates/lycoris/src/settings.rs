@@ -13,7 +13,7 @@ use lycoris_api::{
     Quality, Track, UserPlaylist, UserPlaylistId, UserProfile, new_client_guid,
 };
 use lycoris_audio::{
-    DownloadOptions, DownloadPathOptions, DownloadPathStyle, default_download_dir,
+    DownloadFormat, DownloadOptions, DownloadPathOptions, DownloadPathStyle, default_download_dir,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -553,6 +553,7 @@ pub struct AppSettings {
     pub playback_quality: Quality,
     pub audio_output_device: Option<String>,
     pub download_path_style: DownloadPathStyle,
+    pub download_format: DownloadFormat,
     pub download_dir: Option<String>,
     pub download_concurrency: usize,
     pub download_include_track_number: bool,
@@ -610,6 +611,7 @@ impl Default for AppSettings {
             playback_quality: Quality::default(),
             audio_output_device: None,
             download_path_style: DownloadPathStyle::default(),
+            download_format: DownloadFormat::default(),
             download_dir: None,
             download_concurrency: 2,
             download_include_track_number: false,
@@ -706,6 +708,7 @@ impl AppSettings {
         DownloadOptions {
             path: DownloadPathOptions {
                 style: self.download_path_style,
+                format: self.download_format,
                 include_track_number: self.download_include_track_number,
                 disc_subfolder: self.download_disc_subfolder,
             },
@@ -1255,6 +1258,7 @@ mod tests {
             playback_quality: Quality::Aac,
             audio_output_device: None,
             download_path_style: DownloadPathStyle::ArtistAlbumNested,
+            download_format: DownloadFormat::M4a,
             download_dir: None,
             download_concurrency: 2,
             download_include_track_number: false,
@@ -1431,6 +1435,7 @@ mod tests {
             playback_quality: Quality::HiResLossless,
             audio_output_device: Some("Built-in Audio".to_owned()),
             download_path_style: DownloadPathStyle::ArtistAlbumFlat,
+            download_format: DownloadFormat::Flac,
             download_dir: Some("/tmp/music".to_owned()),
             download_concurrency: 3,
             download_include_track_number: true,

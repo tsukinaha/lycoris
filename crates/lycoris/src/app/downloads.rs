@@ -18,7 +18,7 @@ use gpui_component::{
 };
 use lycoris_api::{Quality, Track, UserPlaylistId};
 use lycoris_audio::{
-    DownloadPathStyle, DownloadProgress, DownloadProgressCallback,
+    DownloadFormat, DownloadPathStyle, DownloadPhase, DownloadProgress, DownloadProgressCallback,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -39,6 +39,8 @@ struct PersistedDownloadRecord {
     track: Track,
     desired_quality: Quality,
     path_style: DownloadPathStyle,
+    #[serde(default)]
+    format: DownloadFormat,
     path: PathBuf,
     quality: Quality,
     size_bytes: u64,
@@ -115,6 +117,7 @@ pub(super) struct DownloadTask {
     pub(super) track: Track,
     pub(super) desired_quality: Quality,
     pub(super) path_style: DownloadPathStyle,
+    pub(super) format: DownloadFormat,
     pub(super) album_artist_override: Option<String>,
     pub(super) fallback_album: Option<String>,
     pub(super) batch_label: Option<String>,
@@ -193,6 +196,7 @@ impl DownloadsState {
         track: Track,
         desired_quality: Quality,
         path_style: DownloadPathStyle,
+        format: DownloadFormat,
         album_artist_override: Option<String>,
         fallback_album: Option<String>,
         batch_label: Option<String>,
@@ -205,6 +209,7 @@ impl DownloadsState {
             track,
             desired_quality,
             path_style,
+            format,
             album_artist_override,
             fallback_album,
             batch_label,
@@ -251,11 +256,22 @@ impl DownloadsState {
             }
             self.next_id = self.next_id.wrapping_add(1);
             let id = self.next_id;
+            let inferred_format = if record
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
+            {
+                DownloadFormat::Flac
+            } else {
+                record.format
+            };
             self.tasks.push(DownloadTask {
                 id,
                 track: record.track,
                 desired_quality: record.desired_quality,
                 path_style: record.path_style,
+                format: inferred_format,
                 album_artist_override: None,
                 fallback_album: None,
                 batch_label: None,
@@ -267,6 +283,7 @@ impl DownloadsState {
                     reused_existing: record.reused_existing,
                 },
                 progress: DownloadProgress {
+                    phase: DownloadPhase::Downloading,
                     completed_segments: 1,
                     total_segments: 1,
                     bytes_written: record.size_bytes,
@@ -297,6 +314,7 @@ impl DownloadsState {
                     track: task.track.clone(),
                     desired_quality: task.desired_quality,
                     path_style: task.path_style,
+                    format: task.format,
                     path: file_path.clone(),
                     quality: *quality,
                     size_bytes: *size_bytes,
@@ -381,9 +399,13 @@ impl BrowserView {
             self.notify_error("音频缓存不可用，无法下载", cx);
             return;
         }
-        let (desired_quality, path_style) = {
+        let (desired_quality, path_style, format) = {
             let settings = &self.preferences.read(cx).settings;
-            (settings.playback_quality, settings.download_path_style)
+            (
+                settings.playback_quality,
+                settings.download_path_style,
+                settings.download_format,
+            )
         };
         let title = track.title.clone();
         let album_artist_override = (!track.album_artist.trim().is_empty())
@@ -392,13 +414,18 @@ impl BrowserView {
             track,
             desired_quality,
             path_style,
+            format,
             album_artist_override,
             None,
             None,
             None,
         );
         self.notify_info(
-            format!("已加入下载任务：“{title}”（{}）", desired_quality.label()),
+            format!(
+                "已加入下载任务：“{title}”（{} · {}）",
+                desired_quality.label(),
+                format.short_label()
+            ),
             cx,
         );
         self.pump_download_queue(cx);
@@ -455,9 +482,13 @@ impl BrowserView {
             return;
         }
 
-        let (desired_quality, path_style) = {
+        let (desired_quality, path_style, format) = {
             let settings = &self.preferences.read(cx).settings;
-            (settings.playback_quality, settings.download_path_style)
+            (
+                settings.playback_quality,
+                settings.download_path_style,
+                settings.download_format,
+            )
         };
         let collection_name = playlist.title.clone();
         let playlist_id = playlist.id.clone();
@@ -486,6 +517,7 @@ impl BrowserView {
                 track,
                 desired_quality,
                 path_style,
+                format,
                 effective_album_artist,
                 fallback_album.clone(),
                 Some(collection_name.clone()),
@@ -500,8 +532,9 @@ impl BrowserView {
         }
         self.notify_info(
             format!(
-                "已将“{collection_name}”的 {added} 首曲目加入下载任务（{}）",
-                desired_quality.label()
+                "已将“{collection_name}”的 {added} 首曲目加入下载任务（{} · {}）",
+                desired_quality.label(),
+                format.short_label()
             ),
             cx,
         );
@@ -545,6 +578,7 @@ impl BrowserView {
             let desired_quality = task.desired_quality;
             let mut task_options = download_options;
             task_options.path.style = task.path_style;
+            task_options.path.format = task.format;
             let album_artist_override = task.album_artist_override.clone();
             let fallback_album = task.fallback_album.clone();
             let cancel = task.cancel.clone();
@@ -601,6 +635,7 @@ impl BrowserView {
                             match result {
                                 Ok(done) => {
                                     item.progress = DownloadProgress {
+                                        phase: item.progress.phase,
                                         completed_segments: item.progress.total_segments.max(1),
                                         total_segments: item.progress.total_segments.max(1),
                                         bytes_written: done.size_bytes,
@@ -719,9 +754,13 @@ impl BrowserView {
     }
 
     pub(super) fn retry_download_task(&mut self, task_id: u64, cx: &mut Context<Self>) {
-        let (desired_quality, path_style) = {
+        let (desired_quality, path_style, format) = {
             let settings = &self.preferences.read(cx).settings;
-            (settings.playback_quality, settings.download_path_style)
+            (
+                settings.playback_quality,
+                settings.download_path_style,
+                settings.download_format,
+            )
         };
         if let Some(task) = self.downloads.tasks.iter_mut().find(|t| t.id == task_id)
             && matches!(
@@ -731,6 +770,7 @@ impl BrowserView {
         {
             task.desired_quality = desired_quality;
             task.path_style = path_style;
+            task.format = format;
             task.progress = DownloadProgress::default();
             task.cancel = CancellationToken::new();
             task.status = DownloadTaskStatus::Queued;
@@ -740,9 +780,13 @@ impl BrowserView {
     }
 
     pub(super) fn retry_all_failed_downloads(&mut self, cx: &mut Context<Self>) {
-        let (desired_quality, path_style) = {
+        let (desired_quality, path_style, format) = {
             let settings = &self.preferences.read(cx).settings;
-            (settings.playback_quality, settings.download_path_style)
+            (
+                settings.playback_quality,
+                settings.download_path_style,
+                settings.download_format,
+            )
         };
         let mut retried = 0usize;
         for task in &mut self.downloads.tasks {
@@ -752,6 +796,7 @@ impl BrowserView {
             ) {
                 task.desired_quality = desired_quality;
                 task.path_style = path_style;
+                task.format = format;
                 task.progress = DownloadProgress::default();
                 task.cancel = CancellationToken::new();
                 task.status = DownloadTaskStatus::Queued;
@@ -819,9 +864,13 @@ impl BrowserView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let scale = text_scale(cx);
-        let (root_dir, path_style) = {
+        let (root_dir, path_style, download_format) = {
             let settings = &self.preferences.read(cx).settings;
-            (settings.effective_download_dir(), settings.download_path_style)
+            (
+                settings.effective_download_dir(),
+                settings.download_path_style,
+                settings.download_format,
+            )
         };
 
         let total_count = self.downloads.tasks.len();
@@ -916,8 +965,9 @@ impl BrowserView {
                             .min_w_0()
                             .truncate()
                             .child(format!(
-                                "保存位置：{} · 目录规则：{}",
+                                "保存位置：{} · 格式：{} · 目录规则：{}",
                                 root_dir.display(),
+                                download_format.short_label(),
                                 path_style.label()
                             )),
                     ),
@@ -1139,14 +1189,29 @@ impl BrowserView {
             ),
             DownloadTaskStatus::Downloading => {
                 let frac = task.progress.fraction();
-                let detail = if task.progress.total_segments > 0 {
-                    let pct = (frac * 100.0).round() as u32;
-                    format!(
-                        "下载解密中 {pct}% · {}",
-                        format_bytes(task.progress.bytes_written)
-                    )
-                } else {
-                    "正在解析音源与密钥…".to_owned()
+                let detail = match task.progress.phase {
+                    DownloadPhase::Downloading => {
+                        if task.progress.total_segments > 0 {
+                            let pct = (frac * 100.0).round() as u32;
+                            format!(
+                                "下载解密中 {pct}% · {}",
+                                format_bytes(task.progress.bytes_written)
+                            )
+                        } else {
+                            "正在解析音源与密钥…".to_owned()
+                        }
+                    }
+                    DownloadPhase::TranscodingFlac => {
+                        if task.progress.bytes_written > 0 {
+                            let pct = (frac * 100.0).round() as u32;
+                            format!(
+                                "正在转换为 FLAC {pct}% · {}",
+                                format_bytes(task.progress.bytes_written)
+                            )
+                        } else {
+                            "正在准备 FLAC 编码与元数据…".to_owned()
+                        }
+                    }
                 };
                 (detail, theme.primary, Some(frac))
             }
@@ -1356,7 +1421,20 @@ impl BrowserView {
                                     .text_size(TEXT_XS * scale.small)
                                     .text_color(theme.secondary_foreground)
                                     .child(quality_label),
-                            ),
+                            )
+                            .when(task.format == DownloadFormat::Flac, |this| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(6.))
+                                        .bg(theme.primary.opacity(0.16))
+                                        .text_size(TEXT_XS * scale.small)
+                                        .text_color(theme.primary)
+                                        .child("FLAC"),
+                                )
+                            }),
                     )
                     .child(subtitle)
                     .when_some(progress_fraction, |this, fraction| {
@@ -1394,7 +1472,7 @@ impl BrowserView {
 #[cfg(test)]
 mod tests {
     use lycoris_api::{Quality, Track};
-    use lycoris_audio::DownloadPathStyle;
+    use lycoris_audio::{DownloadFormat, DownloadPathStyle};
 
     use super::{DownloadTaskStatus, DownloadsState};
 
@@ -1435,6 +1513,7 @@ mod tests {
             make_track("m1", "Keep Me"),
             Quality::Lossless,
             DownloadPathStyle::ArtistAlbumNested,
+            DownloadFormat::Flac,
             None,
             None,
             None,
@@ -1451,6 +1530,7 @@ mod tests {
             make_track("m2", "Missing"),
             Quality::Aac,
             DownloadPathStyle::ArtistAlbumFlat,
+            DownloadFormat::M4a,
             None,
             None,
             None,

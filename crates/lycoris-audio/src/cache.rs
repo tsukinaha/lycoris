@@ -284,6 +284,31 @@ impl AudioCache {
         Ok(())
     }
 
+    /// 若本地缓存已存在该音质的完整 `.m4a` 文件，返回其路径与防淘汰租约（零拷贝读取）。
+    pub(crate) async fn lease_cached_path(
+        &self,
+        track: &Track,
+        quality: Quality,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(PathBuf, CacheLease)>> {
+        let key = track_cache_key(track, quality);
+        let lock = self.key_lock(&key);
+        let _guard = cancel
+            .run_until_cancelled(lock.lock())
+            .await
+            .ok_or_else(|| anyhow!("下载已取消"))?;
+        let src_path = self.entry_path(&key);
+        let Ok(meta) = fs::metadata(&src_path) else {
+            return Ok(None);
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return Ok(None);
+        }
+        self.touch_entry(&key, meta.len()).await;
+        let lease = CacheLease::new(key, self.active_entries.clone());
+        Ok(Some((src_path, lease)))
+    }
+
     /// 若本地缓存已存在该音质的完整 `.m4a` 文件，直接复制到目标路径。
     pub(crate) async fn copy_cached_to(
         &self,
@@ -335,6 +360,7 @@ impl AudioCache {
         {
             if let Some(cb) = &on_progress {
                 cb(DownloadProgress {
+                    phase: DownloadPhase::Downloading,
                     completed_segments: 1,
                     total_segments: 1,
                     bytes_written: size,
@@ -656,7 +682,15 @@ pub fn sanitize_filename(raw: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DownloadPhase {
+    #[default]
+    Downloading,
+    TranscodingFlac,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DownloadProgress {
+    pub phase: DownloadPhase,
     pub completed_segments: usize,
     pub total_segments: usize,
     pub bytes_written: u64,
@@ -709,9 +743,52 @@ impl DownloadPathStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DownloadFormat {
+    /// 保留 Apple Music 解密后的原始容器（`.m4a`：ALAC / AAC / Atmos）
+    #[default]
+    M4a,
+    /// 下载完成后纯 Rust 无损转换为标准 `.flac`（写入 Vorbis 注释与封面）
+    Flac,
+}
+
+impl DownloadFormat {
+    pub const ALL: [Self; 2] = [Self::M4a, Self::Flac];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::M4a => "download-format-m4a",
+            Self::Flac => "download-format-flac",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::M4a => "原始 M4A",
+            Self::Flac => "转为 FLAC",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::M4a => "M4A",
+            Self::Flac => "FLAC",
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::M4a => "m4a",
+            Self::Flac => "flac",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DownloadPathOptions {
     pub style: DownloadPathStyle,
+    pub format: DownloadFormat,
     pub include_track_number: bool,
     pub disc_subfolder: bool,
 }
@@ -761,6 +838,7 @@ pub fn track_download_path(
         base_dir,
         DownloadPathOptions {
             style,
+            format: DownloadFormat::M4a,
             include_track_number: false,
             disc_subfolder: false,
         },
@@ -829,12 +907,13 @@ pub fn track_download_path_with_options(
     let track_num = track_number_override
         .or(track.track_number)
         .filter(|&n| n > 0);
+    let ext = options.format.extension();
     let filename = if options.include_track_number
         && let Some(num) = track_num
     {
-        format!("{num:02} - {title}.m4a")
+        format!("{num:02} - {title}.{ext}")
     } else {
-        format!("{title}.m4a")
+        format!("{title}.{ext}")
     };
     dir.join(filename)
 }
@@ -881,6 +960,7 @@ fn write_decrypted_hls_file(
         }
         if let Some(cb) = on_progress {
             cb(DownloadProgress {
+                phase: DownloadPhase::Downloading,
                 completed_segments: bootstrap.remaining_start.min(total_segments),
                 total_segments,
                 bytes_written: total,
@@ -901,6 +981,7 @@ fn write_decrypted_hls_file(
             }
             if let Some(cb) = on_progress {
                 cb(DownloadProgress {
+                    phase: DownloadPhase::Downloading,
                     completed_segments: (idx + 1).min(total_segments),
                     total_segments,
                     bytes_written: total,
@@ -1426,6 +1507,28 @@ mod tests {
             overridden,
             PathBuf::from(
                 "/tmp/Lycoris/深澤秀行/魔法使いの夜 オリジナルサウンドトラック/星が瞬くこんな夜に.m4a"
+            )
+        );
+
+        let flac_with_opts = track_download_path_with_options(
+            base,
+            DownloadPathOptions {
+                style: DownloadPathStyle::ArtistAlbumNested,
+                format: DownloadFormat::Flac,
+                include_track_number: true,
+                disc_subfolder: true,
+            },
+            None,
+            None,
+            &ost_track,
+            Some(7),
+            Some(2),
+            Some(3),
+        );
+        assert_eq!(
+            flac_with_opts,
+            PathBuf::from(
+                "/tmp/Lycoris/深澤秀行/魔法使いの夜 オリジナルサウンドトラック/Disc 2/07 - 星が瞬くこんな夜に.flac"
             )
         );
     }

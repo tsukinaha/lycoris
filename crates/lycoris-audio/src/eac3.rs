@@ -973,6 +973,9 @@ fn parse_moof_samples(
 }
 
 #[cfg(test)]
+pub(crate) use tests::build_test_eac3_fmp4_bytes;
+
+#[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
@@ -1143,6 +1146,11 @@ mod tests {
             base_time += (chunk.len() as u64) * 1536;
         }
         out
+    }
+
+    pub(crate) fn build_test_eac3_fmp4_bytes(num_frames: usize) -> Result<Vec<u8>> {
+        let packets = encode_test_eac3_packets(num_frames, 6);
+        Ok(build_test_eac3_fmp4(&packets, 2))
     }
 
     #[test]

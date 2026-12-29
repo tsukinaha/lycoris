@@ -2576,6 +2576,7 @@ mod tests {
                     track.clone(),
                     Quality::Lossless,
                     DownloadPathStyle::ArtistAlbumNested,
+                    lycoris_audio::DownloadFormat::Flac,
                     Some("supercell".into()),
                     Some("Today Is A Beautiful Day".into()),
                     Some("Today Is A Beautiful Day".into()),
@@ -2585,6 +2586,7 @@ mod tests {
                     track.clone(),
                     Quality::HiResLossless,
                     DownloadPathStyle::ArtistAlbumFlat,
+                    lycoris_audio::DownloadFormat::M4a,
                     Some("supercell".into()),
                     Some("Today Is A Beautiful Day".into()),
                     Some("Today Is A Beautiful Day".into()),
@@ -2592,6 +2594,7 @@ mod tests {
                 );
                 browser.downloads.tasks[0].status = DownloadTaskStatus::Downloading;
                 browser.downloads.tasks[0].progress = DownloadProgress {
+                    phase: lycoris_audio::DownloadPhase::TranscodingFlac,
                     completed_segments: 5,
                     total_segments: 10,
                     bytes_written: 12 * 1024 * 1024,
