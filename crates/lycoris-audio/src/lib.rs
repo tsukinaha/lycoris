@@ -1,4 +1,5 @@
 mod cache;
+mod metadata;
 mod player;
 
 use std::path::{Path, PathBuf};
@@ -6,7 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use lycoris_api::{CredentialSession, DecryptKind, PlaybackOption, ProtocolClient, Quality, Track};
+use lycoris_api::{
+    CredentialSession, DecryptKind, DownloadMetadata, PlaybackOption, ProtocolClient, Quality,
+    Track,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -221,7 +225,8 @@ pub async fn download_track(
     .await
 }
 
-/// 与 [`download_track`] 相同，但在每个 HLS 分片写入时回调实时下载进度。
+/// 与 [`download_track`] 相同，但在每个 HLS 分片写入时回调实时下载进度，
+/// 并在落盘后自动写入完整 iTunes MP4 元数据与高清封面。
 #[allow(clippy::too_many_arguments)]
 pub async fn download_track_with_progress(
     audio_cache: &AudioCache,
@@ -238,49 +243,60 @@ pub async fn download_track_with_progress(
 ) -> anyhow::Result<DownloadedTrack> {
     anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
 
-    // 若调用方与曲目元数据均未携带“专辑艺人”，先向 Apple Music 查询专辑元数据，
-    // 防止 OST/合辑中不同歌手的曲目被拆分到多个歌手目录。
-    let mut resolved_album_artist = album_artist_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            let a = track.album_artist.trim();
-            (!a.is_empty()).then(|| a.to_owned())
+    // 拉取完整曲目与专辑元数据（专辑艺人、曲目号/总曲目、碟号、作曲、流派、发行日期、版权、高清封面）。
+    let mut meta = cancel
+        .run_until_cancelled(client.resolve_download_metadata(credential, track))
+        .await
+        .ok_or_else(|| anyhow::anyhow!("下载已取消"))?
+        .unwrap_or_else(|_| DownloadMetadata {
+            title: track.title.clone(),
+            artist: track.artists.clone(),
+            album: track.album.clone(),
+            album_artist: track.album_artist.clone(),
+            cover_url: track.cover_url.clone(),
+            ..DownloadMetadata::default()
         });
-    let mut resolved_fallback_album = fallback_album
+    if let Some(override_artist) = album_artist_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if resolved_album_artist.is_none()
-        && let Ok(Some((album_artist, album_title))) =
-            client.resolve_album_metadata(credential, track).await
+        && meta.album_artist.trim().is_empty()
     {
-        if !album_artist.trim().is_empty() {
-            resolved_album_artist = Some(album_artist);
-        }
-        if resolved_fallback_album.is_none() && !album_title.trim().is_empty() {
-            resolved_fallback_album = Some(album_title);
-        }
+        meta.album_artist = override_artist.to_owned();
+    }
+    if let Some(fb_album) = fallback_album.map(str::trim).filter(|s| !s.is_empty())
+        && meta.album.trim().is_empty()
+    {
+        meta.album = fb_album.to_owned();
     }
     anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
+
+    let effective_album_artist = album_artist_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let a = meta.album_artist.trim();
+            (!a.is_empty()).then_some(a)
+        });
+    let effective_fallback_album = (!meta.album.trim().is_empty())
+        .then_some(meta.album.as_str())
+        .or(fallback_album);
 
     let dest_path = track_download_path(
         dest_dir,
         path_style,
-        resolved_album_artist.as_deref(),
-        resolved_fallback_album.as_deref(),
+        effective_album_artist,
+        effective_fallback_album,
         track,
     );
-    if let Ok(meta) = std::fs::metadata(&dest_path)
-        && meta.is_file()
-        && meta.len() > 0
+    if let Ok(meta_fs) = std::fs::metadata(&dest_path)
+        && meta_fs.is_file()
+        && meta_fs.len() > 0
     {
         if let Some(cb) = &on_progress {
             cb(DownloadProgress {
                 completed_segments: 1,
                 total_segments: 1,
-                bytes_written: meta.len(),
+                bytes_written: meta_fs.len(),
             });
         }
         return Ok(DownloadedTrack {
@@ -288,17 +304,19 @@ pub async fn download_track_with_progress(
             quality: track
                 .preferred_quality_from_metadata(desired_quality)
                 .unwrap_or(desired_quality),
-            size_bytes: meta.len(),
+            size_bytes: meta_fs.len(),
             reused_existing: true,
         });
     }
 
-    // 若音频缓存已有匹配音质的完整解密文件，直接复制到目标路径。
+    // 若音频缓存已有匹配音质的完整解密文件，直接复制到目标路径并写入元数据标签。
     if let Some(expected_quality) = track.preferred_quality_from_metadata(desired_quality)
-        && let Some(size_bytes) = audio_cache
+        && let Some(raw_size) = audio_cache
             .copy_cached_to(track, expected_quality, &dest_path, cancel)
             .await?
     {
+        let size_bytes =
+            embed_metadata_best_effort(audio_cache, &dest_path, &meta, cancel, raw_size).await;
         if let Some(cb) = &on_progress {
             cb(DownloadProgress {
                 completed_segments: 1,
@@ -336,7 +354,10 @@ pub async fn download_track_with_progress(
             )
             .await
         {
-            Ok(size_bytes) => {
+            Ok(raw_size) => {
+                let size_bytes =
+                    embed_metadata_best_effort(audio_cache, &dest_path, &meta, cancel, raw_size)
+                        .await;
                 return Ok(DownloadedTrack {
                     path: dest_path,
                     quality: option.quality,
@@ -370,7 +391,15 @@ pub async fn download_track_with_progress(
                     )
                     .await
                 {
-                    Ok(size_bytes) => {
+                    Ok(raw_size) => {
+                        let size_bytes = embed_metadata_best_effort(
+                            audio_cache,
+                            &dest_path,
+                            &meta,
+                            cancel,
+                            raw_size,
+                        )
+                        .await;
                         return Ok(DownloadedTrack {
                             path: dest_path,
                             quality: cenc_opt.quality,
@@ -390,4 +419,33 @@ pub async fn download_track_with_progress(
     }
 
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Apple Music 未返回可下载的音源")))
+}
+
+async fn embed_metadata_best_effort(
+    audio_cache: &AudioCache,
+    dest_path: &Path,
+    meta: &DownloadMetadata,
+    cancel: &CancellationToken,
+    fallback_size: u64,
+) -> u64 {
+    if cancel.is_cancelled() {
+        return fallback_size;
+    }
+    let cover = match meta.cover_url.as_deref() {
+        Some(url) => audio_cache.fetch_cover_cached(url, cancel).await,
+        None => None,
+    };
+    let tag_path = dest_path.to_path_buf();
+    let tag_meta = meta.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = metadata::write_mp4_metadata(
+            &tag_path,
+            &tag_meta,
+            cover.as_ref().map(|bytes| bytes.as_slice()),
+        );
+    })
+    .await;
+    std::fs::metadata(dest_path)
+        .map(|m| m.len())
+        .unwrap_or(fallback_size)
 }

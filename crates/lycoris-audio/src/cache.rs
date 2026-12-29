@@ -146,6 +146,7 @@ pub struct AudioCache {
     index: Arc<AsyncMutex<PersistedIndex>>,
     max_size_bytes: Arc<AtomicU64>,
     maintenance_lock: Arc<AsyncMutex<()>>,
+    cover_cache: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
 }
 
 impl AudioCache {
@@ -170,11 +171,53 @@ impl AudioCache {
             index: Arc::new(AsyncMutex::new(index)),
             max_size_bytes: Arc::new(AtomicU64::new(max_size_bytes)),
             maintenance_lock: Arc::default(),
+            cover_cache: Arc::default(),
         })
     }
 
     pub fn set_max_size_bytes(&self, limit: u64) {
         self.max_size_bytes.store(limit, Ordering::Relaxed);
+    }
+
+    /// 拉取专辑封面原图并做轻量内存缓存，批量下载整张专辑时仅请求一次 CDN。
+    pub(crate) async fn fetch_cover_cached(
+        &self,
+        url: &str,
+        cancel: &CancellationToken,
+    ) -> Option<Arc<Vec<u8>>> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self
+            .cover_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(trimmed)
+            .cloned()
+        {
+            return Some(hit);
+        }
+        let target = trimmed.to_owned();
+        let fetched = cancel
+            .run_until_cancelled(tokio::task::spawn_blocking(move || {
+                am_media::http_get(&target).ok()
+            }))
+            .await?
+            .ok()??;
+        if fetched.is_empty() {
+            return None;
+        }
+        let arc = Arc::new(fetched);
+        let mut guard = self
+            .cover_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(trimmed.to_owned(), arc.clone());
+        Some(arc)
     }
 
     pub async fn maintain(&self) -> Result<()> {

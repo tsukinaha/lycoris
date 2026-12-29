@@ -269,6 +269,25 @@ pub struct Track {
     pub duration_seconds: u64,
 }
 
+/// 下载 `.m4a` 时写入容器的完整曲目与专辑元数据。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DownloadMetadata {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub composer: Option<String>,
+    pub genre: Option<String>,
+    pub release_date: Option<String>,
+    pub track_number: Option<u16>,
+    pub track_total: Option<u16>,
+    pub disc_number: Option<u16>,
+    pub disc_total: Option<u16>,
+    pub copyright: Option<String>,
+    pub content_rating: Option<String>,
+    pub cover_url: Option<String>,
+}
+
 /// Apple Music 可用音质档位（均由纯 Rust `symphonia` 原生解码，无需外部 libmpv）。
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,

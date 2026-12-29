@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use crate::account::CredentialSession;
 use crate::client::{ProtocolClient, extract_artwork_url, parse_track_item, url_encode_query};
 use crate::models::{
-    ArtworkPalette, HomeFeed, HomeItem, HomeItemKind, HomeShelf, PlaylistPage, RadarTrackPage,
-    SearchArtist, SearchPage, Track, UserPlaylist, UserPlaylistId, UserProfile,
+    ArtworkPalette, DownloadMetadata, HomeFeed, HomeItem, HomeItemKind, HomeShelf, PlaylistPage,
+    RadarTrackPage, SearchArtist, SearchPage, Track, UserPlaylist, UserPlaylistId, UserProfile,
 };
 
 impl ProtocolClient {
@@ -983,6 +983,116 @@ impl ProtocolClient {
         .context("更新 Apple Music 歌曲喜欢状态任务异常退出")?
     }
 
+    /// 解析下载曲目所需的完整元数据（标题、歌手、专辑艺人、专辑名、作曲、流派、发行日期、
+    /// 曲目号/总曲目数、碟号、版权、分级以及高分辨率封面 URL）。
+    pub async fn resolve_download_metadata(
+        &self,
+        credential: &CredentialSession,
+        track: &Track,
+    ) -> Result<DownloadMetadata> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let track = track.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut meta = DownloadMetadata {
+                title: track.title.clone(),
+                artist: track.artists.clone(),
+                album: track.album.clone(),
+                album_artist: track.album_artist.clone(),
+                cover_url: track.cover_url.as_deref().map(upgrade_cover_url_hires),
+                ..DownloadMetadata::default()
+            };
+
+            let Ok(sf) = client.storefront_blocking(&credential) else {
+                return Ok(meta);
+            };
+
+            let mut discovered_album_mid = (!track.album_mid.trim().is_empty())
+                .then(|| track.album_mid.clone());
+
+            let mut absorbed_song = false;
+            if !track.mid.trim().is_empty() && !track.mid.starts_with("i.")
+                && let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/songs/{}?include=albums", track.mid),
+                )
+            {
+                if let Some(album_id) = absorb_song_download_metadata(&json, &mut meta)
+                    && discovered_album_mid.is_none()
+                {
+                    discovered_album_mid = Some(album_id);
+                }
+                absorbed_song = true;
+            }
+
+            let library_id = track
+                .media_mid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| track.mid.starts_with("i.").then_some(track.mid.as_str()));
+            if !absorbed_song
+                && let Some(lib_id) = library_id
+                && let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/me/library/songs/{lib_id}?include=albums"),
+                )
+                && let Some(album_id) = absorb_song_download_metadata(&json, &mut meta)
+                && discovered_album_mid.is_none()
+            {
+                discovered_album_mid = Some(album_id);
+            }
+
+            // 若尚未拿到完整专辑信息（例如 album_artist、track_total 或 copyright），补拉专辑详情。
+            let needs_album_details = meta.album_artist.trim().is_empty()
+                || meta.track_total.is_none()
+                || meta.copyright.is_none();
+            if needs_album_details
+                && let Some(album_mid) = discovered_album_mid.as_deref()
+            {
+                let path = if album_mid.starts_with("l.") {
+                    format!("/v1/me/library/albums/{album_mid}")
+                } else {
+                    format!("/v1/catalog/{sf}/albums/{album_mid}")
+                };
+                if let Ok(json) = client.catalog_get_json_blocking(&credential, &path)
+                    && let Some(entry) = json
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                {
+                    absorb_album_download_metadata(entry, &mut meta);
+                }
+            }
+
+            // 最后回退：若仍无 album_artist，通过专辑名搜索目录专辑。
+            if meta.album_artist.trim().is_empty() && !meta.album.trim().is_empty() {
+                let term = url_encode_query(meta.album.trim());
+                if let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/search?term={term}&types=albums&limit=5"),
+                ) && let Some(album) = pick_matching_album(&json, &track)
+                    && !album.owner.trim().is_empty()
+                {
+                    meta.album_artist = album.owner;
+                    if meta.album.trim().is_empty() {
+                        meta.album = album.title;
+                    }
+                    if meta.track_total.is_none() && album.track_count > 0 {
+                        meta.track_total = u16::try_from(album.track_count).ok();
+                    }
+                    if meta.cover_url.is_none() {
+                        meta.cover_url = album.cover_url.as_deref().map(upgrade_cover_url_hires);
+                    }
+                }
+            }
+
+            Ok(meta)
+        })
+        .await
+        .context("解析 Apple Music 下载元数据任务异常退出")?
+    }
+
     /// 解析单曲所属专辑的真实“专辑艺人”（Album Artist）与专辑名，
     /// 确保同一张合辑/OST 专辑的曲目下载时始终归入同一个专辑目录。
     pub async fn resolve_album_metadata(
@@ -1191,6 +1301,182 @@ impl ProtocolClient {
         .await
         .context("解析 Apple Music 单曲所属专辑任务异常退出")?
     }
+}
+
+fn upgrade_cover_url_hires(url: &str) -> String {
+    if url.contains("mzstatic.com") {
+        url.replace("600x600", "1200x1200")
+            .replace("400x400", "1200x1200")
+            .replace("300x300", "1200x1200")
+    } else {
+        url.to_owned()
+    }
+}
+
+fn pick_preferred_genre(attrs: &Value) -> Option<String> {
+    let arr = attrs.get("genreNames")?.as_array()?;
+    let genres: Vec<&str> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if genres.is_empty() {
+        return None;
+    }
+    let specific = genres.iter().copied().find(|g| {
+        !matches!(
+            g.to_lowercase().as_str(),
+            "music" | "ミュージック" | "音楽" | "音乐" | "音樂"
+        )
+    });
+    Some(specific.unwrap_or(genres[0]).to_owned())
+}
+
+fn absorb_album_download_metadata(entry: &Value, meta: &mut DownloadMetadata) {
+    let Some(attrs) = entry.get("attributes") else {
+        return;
+    };
+    if let Some(artist) = attrs
+        .get("artistName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        meta.album_artist = artist.to_owned();
+    }
+    if meta.album.trim().is_empty()
+        && let Some(name) = attrs
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        meta.album = name.to_owned();
+    }
+    if meta.track_total.is_none()
+        && let Some(tc) = attrs.get("trackCount").and_then(Value::as_u64)
+        && tc > 0
+    {
+        meta.track_total = u16::try_from(tc).ok();
+    }
+    if meta.copyright.is_none() {
+        meta.copyright = attrs
+            .get("copyright")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    if meta.release_date.is_none() {
+        meta.release_date = attrs
+            .get("releaseDate")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    if meta.genre.is_none() {
+        meta.genre = pick_preferred_genre(attrs);
+    }
+    if let Some(cover) = extract_artwork_url(attrs, 1200) {
+        meta.cover_url = Some(cover);
+    }
+}
+
+fn absorb_song_download_metadata(json: &Value, meta: &mut DownloadMetadata) -> Option<String> {
+    let entry = json.get("data")?.as_array()?.first()?;
+    if let Some(attrs) = entry.get("attributes") {
+        if let Some(name) = attrs
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta.title = name.to_owned();
+        }
+        if let Some(artist) = attrs
+            .get("artistName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta.artist = artist.to_owned();
+        }
+        if let Some(album) = attrs
+            .get("albumName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta.album = album.to_owned();
+        }
+        if meta.album_artist.trim().is_empty()
+            && let Some(aa) = attrs
+                .get("albumArtistName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            meta.album_artist = aa.to_owned();
+        }
+        if meta.composer.is_none() {
+            meta.composer = attrs
+                .get("composerName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if meta.genre.is_none() {
+            meta.genre = pick_preferred_genre(attrs);
+        }
+        if meta.release_date.is_none() {
+            meta.release_date = attrs
+                .get("releaseDate")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if meta.track_number.is_none()
+            && let Some(tn) = attrs.get("trackNumber").and_then(Value::as_u64)
+            && tn > 0
+        {
+            meta.track_number = u16::try_from(tn).ok();
+        }
+        if meta.disc_number.is_none()
+            && let Some(dn) = attrs.get("discNumber").and_then(Value::as_u64)
+            && dn > 0
+        {
+            meta.disc_number = u16::try_from(dn).ok();
+        }
+        if meta.content_rating.is_none() {
+            meta.content_rating = attrs
+                .get("contentRating")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if let Some(cover) = extract_artwork_url(attrs, 1200) {
+            meta.cover_url = Some(cover);
+        }
+    }
+
+    let album_entry = entry
+        .get("relationships")
+        .and_then(|r| r.get("albums"))
+        .and_then(|a| a.get("data"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())?;
+    absorb_album_download_metadata(album_entry, meta);
+    album_entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn resolve_album_owner_and_title(
@@ -2189,5 +2475,61 @@ mod tests {
         });
         let matched = pick_matching_album(&search, &track).expect("matched album");
         assert_eq!(matched.id, UserPlaylistId::Album { mid: "222".into() });
+    }
+
+    #[test]
+    fn absorbs_rich_download_metadata_from_song_and_album_relationship() {
+        let payload = json!({
+            "data": [{
+                "id": "1440868899",
+                "type": "songs",
+                "attributes": {
+                    "name": "星が瞬くこんな夜に",
+                    "artistName": "supercell",
+                    "albumName": "魔法使いの夜 オリジナルサウンドトラック",
+                    "composerName": "ryo",
+                    "genreNames": ["ミュージック", "サウンドトラック"],
+                    "releaseDate": "2012-05-09",
+                    "trackNumber": 28,
+                    "discNumber": 3,
+                    "contentRating": "clean",
+                    "artwork": { "url": "https://is1-ssl.mzstatic.com/image/{w}x{h}bb.jpg" }
+                },
+                "relationships": {
+                    "albums": {
+                        "data": [{
+                            "id": "1536412345",
+                            "type": "albums",
+                            "attributes": {
+                                "name": "魔法使いの夜 オリジナルサウンドトラック",
+                                "artistName": "深澤秀行",
+                                "trackCount": 58,
+                                "copyright": "℗ 2012 TYPE-MOON",
+                                "artwork": { "url": "https://is1-ssl.mzstatic.com/image/al/{w}x{h}bb.jpg" }
+                            }
+                        }]
+                    }
+                }
+            }]
+        });
+        let mut meta = DownloadMetadata::default();
+        let album_id = absorb_song_download_metadata(&payload, &mut meta);
+        assert_eq!(album_id.as_deref(), Some("1536412345"));
+        assert_eq!(meta.title, "星が瞬くこんな夜に");
+        assert_eq!(meta.artist, "supercell");
+        assert_eq!(meta.album, "魔法使いの夜 オリジナルサウンドトラック");
+        assert_eq!(meta.album_artist, "深澤秀行");
+        assert_eq!(meta.composer.as_deref(), Some("ryo"));
+        assert_eq!(meta.genre.as_deref(), Some("サウンドトラック"));
+        assert_eq!(meta.release_date.as_deref(), Some("2012-05-09"));
+        assert_eq!(meta.track_number, Some(28));
+        assert_eq!(meta.track_total, Some(58));
+        assert_eq!(meta.disc_number, Some(3));
+        assert_eq!(meta.copyright.as_deref(), Some("℗ 2012 TYPE-MOON"));
+        assert_eq!(meta.content_rating.as_deref(), Some("clean"));
+        assert_eq!(
+            meta.cover_url.as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/al/1200x1200bb.jpg")
+        );
     }
 }
