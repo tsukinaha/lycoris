@@ -1096,10 +1096,33 @@ pub fn playlist_cover_top_rounded(
     playlist_cover(playlist, size, px(0.), scale_factor, cx)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableRow {
+    DiscHeader(u16),
+    Track(usize),
+}
+
+fn has_multiple_discs(tracks: &[Arc<Track>]) -> bool {
+    let mut first_disc: Option<u16> = None;
+    for track in tracks {
+        let disc = track.disc_number.unwrap_or(1);
+        if disc > 1 {
+            return true;
+        }
+        match first_disc {
+            None => first_disc = Some(disc),
+            Some(first) if first != disc => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub struct TrackTableDelegate {
     columns: Vec<Column>,
     header_height: Pixels,
     tracks: Vec<Arc<Track>>,
+    rows: Vec<TableRow>,
     loading: bool,
     has_more: bool,
     playing_index: Option<usize>,
@@ -1107,6 +1130,7 @@ pub struct TrackTableDelegate {
     playback_active: bool,
     show_liked_actions: bool,
     show_covers: bool,
+    is_album: bool,
     available_width: Pixels,
     load_more_sender: mpsc::Sender<()>,
     event_sender: mpsc::UnboundedSender<TrackTableEvent>,
@@ -1121,6 +1145,7 @@ impl TrackTableDelegate {
             columns: track_columns(px(792.)),
             header_height: px(36.),
             tracks: Vec::new(),
+            rows: Vec::new(),
             loading: false,
             has_more: false,
             playing_index: None,
@@ -1128,10 +1153,50 @@ impl TrackTableDelegate {
             playback_active: false,
             show_liked_actions: false,
             show_covers: true,
+            is_album: false,
             available_width: px(792.),
             load_more_sender,
             event_sender,
         }
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        if self.is_album && has_multiple_discs(&self.tracks) {
+            let mut current_disc: Option<u16> = None;
+            for (track_ix, track) in self.tracks.iter().enumerate() {
+                let disc = track.disc_number.unwrap_or(1);
+                if current_disc != Some(disc) {
+                    current_disc = Some(disc);
+                    self.rows.push(TableRow::DiscHeader(disc));
+                }
+                self.rows.push(TableRow::Track(track_ix));
+            }
+        } else {
+            self.rows
+                .extend((0..self.tracks.len()).map(TableRow::Track));
+        }
+    }
+
+    pub fn track_index_for_row(&self, row_ix: usize) -> Option<usize> {
+        match self.rows.get(row_ix).copied() {
+            Some(TableRow::Track(track_ix)) => Some(track_ix),
+            _ => None,
+        }
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn disc_count(&self) -> usize {
+        if !self.is_album {
+            return 0;
+        }
+        self.rows
+            .iter()
+            .filter(|row| matches!(row, TableRow::DiscHeader(_)))
+            .count()
     }
 
     fn render_artists(&self, row_ix: usize, track: &Track, cx: &App) -> AnyElement {
@@ -1187,13 +1252,15 @@ impl TrackTableDelegate {
 
     pub fn reset(&mut self, playlist_id: &UserPlaylistId) {
         self.tracks.clear();
+        self.rows.clear();
         self.loading = true;
         self.has_more = false;
         self.playing_index = None;
         self.loading_index = None;
         self.playback_active = false;
         self.show_liked_actions = *playlist_id == UserPlaylistId::Liked;
-        self.show_covers = !matches!(playlist_id, UserPlaylistId::Album { .. });
+        self.is_album = matches!(playlist_id, UserPlaylistId::Album { .. });
+        self.show_covers = !self.is_album;
         self.columns = track_columns(self.available_width);
     }
 
@@ -1201,12 +1268,14 @@ impl TrackTableDelegate {
         self.tracks = tracks;
         self.loading = loading;
         self.has_more = has_more;
+        self.rebuild_rows();
     }
 
     pub fn append_tracks(&mut self, tracks: Vec<Arc<Track>>, has_more: bool) {
         self.tracks.extend(tracks);
         self.loading = false;
         self.has_more = has_more;
+        self.rebuild_rows();
     }
 
     pub fn set_loading(&mut self, loading: bool) -> bool {
@@ -1254,6 +1323,7 @@ impl TrackTableDelegate {
 
     pub fn clear(&mut self) {
         self.tracks.clear();
+        self.rows.clear();
         self.loading = false;
         self.has_more = false;
         self.playing_index = None;
@@ -1261,6 +1331,7 @@ impl TrackTableDelegate {
         self.playback_active = false;
         self.show_liked_actions = false;
         self.show_covers = true;
+        self.is_album = false;
         self.columns = track_columns(self.available_width);
     }
 }
@@ -1271,7 +1342,7 @@ impl TableDelegate for TrackTableDelegate {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.tracks.len()
+        self.rows.len()
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -1323,15 +1394,27 @@ impl TableDelegate for TrackTableDelegate {
         &mut self,
         row_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> Stateful<gpui::Div> {
-        div()
-            .id(("track-row", row_ix))
-            .debug_selector(move || format!("track-row-{row_ix}"))
-            .group(format!("track-row-{row_ix}"))
-            .mx_1()
-            .border_b_0()
-            .rounded(px(9.))
+        match self.rows.get(row_ix).copied() {
+            Some(TableRow::DiscHeader(disc)) => div()
+                .id(("disc-header", row_ix))
+                .debug_selector(move || format!("disc-header-{disc}"))
+                .mx_1()
+                .border_b_0()
+                .when(row_ix > 0, |this| {
+                    this.border_t_1().border_color(cx.theme().border.opacity(0.6))
+                })
+                .rounded(px(9.)),
+            Some(TableRow::Track(track_ix)) => div()
+                .id(("track-row", track_ix))
+                .debug_selector(move || format!("track-row-{track_ix}"))
+                .group(format!("track-row-{track_ix}"))
+                .mx_1()
+                .border_b_0()
+                .rounded(px(9.)),
+            None => div().id(("track-row-empty", row_ix)),
+        }
     }
 
     fn render_td(
@@ -1342,10 +1425,39 @@ impl TableDelegate for TrackTableDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let scale = text_scale(cx);
-        let Some(track) = self.tracks.get(row_ix).cloned() else {
+        let key = self.columns[col_ix].key.as_ref();
+        let track_ix = match self.rows.get(row_ix).copied() {
+            Some(TableRow::DiscHeader(disc)) => {
+                return match key {
+                    "number" => h_flex()
+                        .w_full()
+                        .h_full()
+                        .items_center()
+                        .child(media_icon_hsla(
+                            MediaIcon::Album,
+                            cx.theme().muted_foreground,
+                            px(16.),
+                        ))
+                        .into_any_element(),
+                    "title" => h_flex()
+                        .w_full()
+                        .h_full()
+                        .items_center()
+                        .text_size(TEXT_BASE * scale.body)
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child(format!("Disc {disc}"))
+                        .into_any_element(),
+                    _ => div().into_any_element(),
+                };
+            }
+            Some(TableRow::Track(ix)) => ix,
+            None => return div().into_any_element(),
+        };
+        let Some(track) = self.tracks.get(track_ix).cloned() else {
             return div().into_any_element();
         };
-        let key = self.columns[col_ix].key.as_ref();
+        let row_ix = track_ix;
         match key {
             "number" => {
                 if self.loading_index == Some(row_ix) {
@@ -1376,6 +1488,11 @@ impl TableDelegate for TrackTableDelegate {
                         .into_any_element()
                 } else {
                     let group = format!("track-row-{row_ix}");
+                    let display_number = if self.is_album {
+                        track.track_number.map(usize::from).unwrap_or(row_ix + 1)
+                    } else {
+                        row_ix + 1
+                    };
                     h_flex()
                         .relative()
                         .w_full()
@@ -1386,7 +1503,7 @@ impl TableDelegate for TrackTableDelegate {
                                 .debug_selector(move || format!("track-number-{row_ix}"))
                                 .group_hover(group.clone(), |style| style.opacity(0.))
                                 .text_size(TEXT_BASE * scale.small)
-                                .child((row_ix + 1).to_string()),
+                                .child(display_number.to_string()),
                         )
                         .child(
                             div()

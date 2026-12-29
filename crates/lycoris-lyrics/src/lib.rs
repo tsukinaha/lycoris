@@ -31,10 +31,15 @@ pub struct LyricLine {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedLyrics {
     pub lines: Vec<LyricLine>,
+    /// 是否包含逐句/逐字时间轴；为 `false` 时表示纯文本歌词（如 Apple Music `itunes:timing="None"`）。
+    pub synced: bool,
 }
 
 impl ParsedLyrics {
     pub fn active_index(&self, position: Duration) -> Option<usize> {
+        if !self.synced {
+            return None;
+        }
         self.lines
             .partition_point(|line| line.start <= position)
             .checked_sub(1)
@@ -48,7 +53,9 @@ pub fn parse_lyrics(
 ) -> ParsedLyrics {
     if ttml::is_ttml(original) {
         let mut parsed = ttml::parse_ttml(original);
-        if let Some(extra_trans) = translated {
+        if parsed.synced
+            && let Some(extra_trans) = translated
+        {
             let extra = parse_timed_lyrics(extra_trans);
             align_lyric_lines(&mut parsed.lines, &extra, |line, translation| {
                 if line.translation.is_none() {
@@ -56,11 +63,13 @@ pub fn parse_lyrics(
                 }
             });
         }
-        if parsed.lines.iter().any(|line| {
-            line.text
-                .chars()
-                .any(|character| matches!(character, '\u{3040}'..='\u{30ff}'))
-        }) {
+        if parsed.synced
+            && parsed.lines.iter().any(|line| {
+                line.text
+                    .chars()
+                    .any(|character| matches!(character, '\u{3040}'..='\u{30ff}'))
+            })
+        {
             if !parsed.romanized_lines.is_empty() {
                 align_lyric_lines(&mut parsed.lines, &parsed.romanized_lines, attach_ruby);
             } else if let Some(extra_roma) = romanized {
@@ -70,30 +79,64 @@ pub fn parse_lyrics(
         }
         return ParsedLyrics {
             lines: parsed.lines,
+            synced: parsed.synced,
         };
     }
 
-    let mut original = parse_timed_lyrics(original);
-    let translated = translated.map(parse_timed_lyrics).unwrap_or_default();
-    if original.is_empty() {
-        original = translated;
-        return ParsedLyrics { lines: original };
+    let mut original_lines = parse_timed_lyrics(original);
+    let translated_lines = translated.map(parse_timed_lyrics).unwrap_or_default();
+    if original_lines.is_empty() {
+        if !translated_lines.is_empty() {
+            return ParsedLyrics {
+                lines: translated_lines,
+                synced: true,
+            };
+        }
+        let plain = parse_plain_lyrics(original);
+        if !plain.is_empty() {
+            return ParsedLyrics {
+                lines: plain,
+                synced: false,
+            };
+        }
+        return ParsedLyrics::default();
     }
 
-    align_lyric_lines(&mut original, &translated, |line, translation| {
+    align_lyric_lines(&mut original_lines, &translated_lines, |line, translation| {
         line.translation = provider_translation(&translation.text);
     });
 
-    if original.iter().any(|line| {
+    if original_lines.iter().any(|line| {
         line.text
             .chars()
             .any(|character| matches!(character, '\u{3040}'..='\u{30ff}'))
     }) {
         let romanized = romanized.map(parse_timed_lyrics).unwrap_or_default();
-        align_lyric_lines(&mut original, &romanized, attach_ruby);
+        align_lyric_lines(&mut original_lines, &romanized, attach_ruby);
     }
 
-    ParsedLyrics { lines: original }
+    ParsedLyrics {
+        lines: original_lines,
+        synced: true,
+    }
+}
+
+fn parse_plain_lyrics(raw: &str) -> Vec<LyricLine> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() || trimmed.starts_with('<') {
+        return Vec::new();
+    }
+    trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| LyricLine {
+            start: Duration::ZERO,
+            text: line.to_owned(),
+            words: Vec::new(),
+            translation: None,
+        })
+        .collect()
 }
 
 fn align_lyric_lines(

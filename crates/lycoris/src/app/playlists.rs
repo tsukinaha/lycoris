@@ -476,7 +476,7 @@ impl BrowserView {
             let table = self.track_table.read(cx);
             resolved_playlist_scroll_row(
                 position.row,
-                table.delegate().tracks().len(),
+                table.delegate().row_count(),
                 table.delegate().has_more(),
             )
         };
@@ -1237,6 +1237,21 @@ impl BrowserView {
                     .build(window, cx)
             })
         });
+        let disc_count = self.track_table.read(cx).delegate().disc_count();
+        let track_summary = if disc_count > 1 {
+            format!(
+                "{}{} 首歌曲 · {} 张光盘",
+                if has_metadata { "· " } else { "" },
+                playlist.track_count,
+                disc_count,
+            )
+        } else {
+            format!(
+                "{}{} 首歌曲",
+                if has_metadata { "· " } else { "" },
+                playlist.track_count
+            )
+        };
         detail_page_header(narrow)
             .child(
                 h_flex()
@@ -1313,11 +1328,7 @@ impl BrowserView {
                                         div()
                                             .font_normal()
                                             .text_color(theme.secondary_foreground)
-                                            .child(format!(
-                                                "{}{} 首歌曲",
-                                                if has_metadata { "· " } else { "" },
-                                                playlist.track_count
-                                            )),
+                                            .child(track_summary),
                                     ),
                             )
                             .child(

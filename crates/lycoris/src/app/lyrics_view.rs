@@ -6,14 +6,16 @@ use gpui_base::animation::ease_out_cubic;
 use gpui_component::{
     ActiveTheme as _, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    scroll::ScrollableElement as _,
+    v_flex,
 };
 use lycoris_audio::AudioPlayer;
 use lycoris_lyrics::{LyricLine, ParsedLyrics};
 
 use super::PLAYER_BAR_HEIGHT;
 use super::animation::frame_is_due;
-use crate::design::{TEXT_BASE, text_scale};
+use crate::design::{TEXT_BASE, TEXT_SM, TEXT_XS, text_scale};
 use crate::http::{BlurredCoverStyle, blurred_cover_image};
 use crate::icons::{MediaIcon, tinted_media_icon};
 use crate::settings::{
@@ -1011,6 +1013,7 @@ pub(super) struct LyricsView {
     lyric_layout_cache: LyricLayoutCache,
     lyric_motion_state: Option<LyricMotionState>,
     cached_lyrics_panel: Option<CachedLyricsPanel>,
+    unsynced_scroll_handle: ScrollHandle,
     lyric_highlight_frame_pending: bool,
     lyric_scroll_frame_pending: bool,
     previous_cover: Option<Arc<RenderImage>>,
@@ -1054,6 +1057,7 @@ impl LyricsView {
             lyric_layout_cache: LyricLayoutCache::default(),
             lyric_motion_state: None,
             cached_lyrics_panel: None,
+            unsynced_scroll_handle: ScrollHandle::new(),
             lyric_highlight_frame_pending: true,
             lyric_scroll_frame_pending: true,
             previous_cover: None,
@@ -1076,6 +1080,7 @@ impl LyricsView {
             self.lyric_layout_cache.source = None;
         }
         if self.input.mid != input.mid {
+            self.unsynced_scroll_handle.set_offset(point(px(0.), px(0.)));
             let old_cover = if self.backdrop.pending.is_some() && self.previous_cover.is_some() {
                 self.previous_cover.take()
             } else {
@@ -1172,7 +1177,10 @@ impl LyricsView {
     fn needs_lyric_frames(&self, reduce_motion: bool) -> bool {
         self.window_visible
             && self.input.visible
-            && matches!(&self.input.content, LyricsContent::Ready(lyrics) if !lyrics.lines.is_empty())
+            && matches!(
+                &self.input.content,
+                LyricsContent::Ready(lyrics) if lyrics.synced && !lyrics.lines.is_empty()
+            )
             && (self.input.advancing || self.lyric_motion_is_active(reduce_motion))
     }
 
@@ -1268,6 +1276,81 @@ impl LyricsView {
         };
         if lyrics.lines.is_empty() {
             return message("暂无歌词", None);
+        }
+
+        if !lyrics.synced {
+            let font_scale = self.input.font_scale as f32 / 100.;
+            let spacing_scale = self.input.line_spacing as f32 / 100.;
+            let base_font = if narrow { px(20.) } else if compact { px(22.) } else { px(24.) };
+            let line_font_size = base_font * font_scale;
+            let line_gap = px(18.) * spacing_scale;
+            let translation_size = (if narrow { TEXT_SM } else { TEXT_BASE }) * font_scale;
+            let lyric_font = self.input.font.clone();
+            let ui_scale = text_scale(cx);
+
+            return div()
+                .relative()
+                .size_full()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("unsynced-lyrics-scroll")
+                        .debug_selector(|| "unsynced-lyrics-scroll".into())
+                        .size_full()
+                        .pr_4()
+                        .track_scroll(&self.unsynced_scroll_handle)
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .py_8()
+                                .gap(line_gap)
+                                .child(
+                                    div()
+                                        .text_size(TEXT_XS * ui_scale.small)
+                                        .text_color(colors.secondary)
+                                        .child("纯文本歌词 · 暂无逐句时间轴"),
+                                )
+                                .children(lyrics.lines.iter().enumerate().map(|(ix, line)| {
+                                    v_flex()
+                                        .id(("unsynced-lyric-line", ix))
+                                        .debug_selector(move || format!("unsynced-lyric-line-{ix}"))
+                                        .w_full()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .font(lyric_font.clone())
+                                                .text_size(line_font_size)
+                                                .line_height(line_font_size * 1.4)
+                                                .font_medium()
+                                                .text_color(colors.body)
+                                                .child(line.text.clone()),
+                                        )
+                                        .when_some(line.translation.clone(), |row, trans| {
+                                            row.child(
+                                                div()
+                                                    .w_full()
+                                                    .font(lyric_font.clone())
+                                                    .text_size(translation_size)
+                                                    .line_height(translation_size * 1.45)
+                                                    .text_color(colors.secondary)
+                                                    .child(trans),
+                                            )
+                                        })
+                                })),
+                        )
+                        .map(|area| {
+                            gpui_base::ScrollBounce::new(
+                                "unsynced-lyrics-wheel",
+                                &self.unsynced_scroll_handle,
+                                area,
+                            )
+                            .enabled(false)
+                        }),
+                )
+                .vertical_scrollbar(&self.unsynced_scroll_handle)
+                .into_any_element();
         }
 
         let lyric_font = &self.input.font;
@@ -2103,6 +2186,7 @@ mod tests {
                     translation: matches!(index / 2 % 4, 1 | 2).then(|| "歌曲".into()),
                 })
                 .collect(),
+            synced: true,
         });
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
@@ -2175,5 +2259,40 @@ mod tests {
                 assert_eq!(cache.scroll_anchor, 0.);
             });
         });
+    }
+
+    #[gpui::test]
+    fn test_unsynced_lyrics_render_scrollable_lines(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|_, _| LyricsView::new(None, font(".SystemUIFont")));
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="None">
+  <body>
+    <div>
+      <p>第一句纯文本歌词</p>
+      <p>第二句纯文本歌词</p>
+    </div>
+  </body>
+</tt>"#;
+        let parsed = Arc::new(lyrics::parse_lyrics(ttml, None, None));
+        assert!(!parsed.synced);
+        assert_eq!(parsed.lines.len(), 2);
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.input.mid = "1751618428".into();
+                view.input.visible = true;
+                view.input.expanded = true;
+                view.input.advancing = true;
+                view.input.content = LyricsContent::Ready(parsed);
+                assert!(!view.needs_lyric_frames(false));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        assert!(cx.debug_bounds("unsynced-lyrics-scroll").is_some());
+        assert!(cx.debug_bounds("unsynced-lyric-line-0").is_some());
+        assert!(cx.debug_bounds("unsynced-lyric-line-1").is_some());
     }
 }

@@ -1436,6 +1436,8 @@ mod tests {
             album: String::new(),
             album_artist: String::new(),
             album_mid: String::new(),
+            disc_number: None,
+            track_number: None,
             cover_url: None,
             duration_seconds,
         })

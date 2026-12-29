@@ -2401,6 +2401,8 @@ mod tests {
             album: "Today Is A Beautiful Day".into(),
             album_artist: String::new(),
             album_mid: String::new(),
+            disc_number: None,
+            track_number: None,
             cover_url: Some("https://example.com/cover.jpg".into()),
             duration_seconds: 269,
         };

@@ -1296,6 +1296,8 @@ mod tests {
             album: "魔法使いの夜 オリジナルサウンドトラック".into(),
             album_artist: "深澤秀行".into(),
             album_mid: String::new(),
+            disc_number: None,
+            track_number: None,
             cover_url: None,
             duration_seconds: 240,
         };
@@ -1363,6 +1365,8 @@ mod tests {
             album: "Album".into(),
             album_artist: "Artist".into(),
             album_mid: String::new(),
+            disc_number: None,
+            track_number: None,
             cover_url: None,
             duration_seconds: 10,
         };

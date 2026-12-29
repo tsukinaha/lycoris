@@ -265,6 +265,10 @@ pub struct Track {
     #[serde(default)]
     pub album_artist: String,
     pub album_mid: String,
+    #[serde(default)]
+    pub disc_number: Option<u16>,
+    #[serde(default)]
+    pub track_number: Option<u16>,
     pub cover_url: Option<String>,
     pub duration_seconds: u64,
 }

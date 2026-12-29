@@ -223,8 +223,11 @@ impl BrowserView {
                 },
             ),
             cx.subscribe(&track_table, |this, _, event: &TableEvent, cx| {
-                if let TableEvent::DoubleClickedRow(index) = event {
-                    this.select_track(Some(*index), cx);
+                if let TableEvent::DoubleClickedRow(index) = event
+                    && let Some(track_ix) =
+                        this.track_table.read(cx).delegate().track_index_for_row(*index)
+                {
+                    this.select_track(Some(track_ix), cx);
                 }
             }),
             cx.subscribe(&search_track_table, |this, _, event: &TableEvent, cx| {
@@ -2511,5 +2514,86 @@ mod tests {
         });
         // 避免未使用的 Modifiers 告警
         let _ = Modifiers::none();
+    }
+
+    #[gpui::test]
+    fn test_multi_disc_album_shows_disc_headers_and_maps_rows(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use gpui::size;
+        use lycoris_api::{Track, UserPlaylist, UserPlaylistId};
+
+        cx.update(gpui_component::init);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            window.set_rem_size(px(14.));
+            TestBrowser {
+                browser: new_browser(window, cx),
+                reveal: 0.,
+                hidden: false,
+            }
+        });
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        let browser = host.read_with(cx, |host, _| host.browser.clone());
+
+        let make_track = |mid: &str, title: &str, disc: u16, num: u16| -> Arc<Track> {
+            Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "mid": mid,
+                    "title": title,
+                    "artists": "深澤秀行",
+                    "album": "魔法使いの夜 オリジナルサウンドトラック",
+                    "album_artist": "深澤秀行",
+                    "album_mid": "1751618259",
+                    "disc_number": disc,
+                    "track_number": num,
+                    "duration_seconds": 180,
+                }))
+                .unwrap(),
+            )
+        };
+        let tracks = vec![
+            make_track("1", "Track 1-1", 1, 1),
+            make_track("2", "Track 1-2", 1, 2),
+            make_track("3", "Track 2-1", 2, 1),
+        ];
+        let album = UserPlaylist {
+            id: UserPlaylistId::Album {
+                mid: "1751618259".into(),
+            },
+            title: "魔法使いの夜 オリジナルサウンドトラック".into(),
+            cover_url: None,
+            description: String::new(),
+            owner: "深澤秀行".into(),
+            owner_avatar_url: None,
+            track_count: 3,
+        };
+
+        cx.update(|window, cx| {
+            browser.update(cx, |browser, cx| {
+                browser.open_home_playlist(album, window, cx);
+                browser.track_table.update(cx, |table, cx| {
+                    table.delegate_mut().set_tracks(tracks, false, false);
+                    cx.notify();
+                });
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        assert!(cx.debug_bounds("disc-header-1").is_some());
+        assert!(cx.debug_bounds("disc-header-2").is_some());
+        assert!(cx.debug_bounds("track-row-0").is_some());
+        assert!(cx.debug_bounds("track-row-1").is_some());
+        assert!(cx.debug_bounds("track-row-2").is_some());
+
+        browser.read_with(cx, |browser, cx| {
+            let delegate = browser.track_table.read(cx).delegate();
+            assert_eq!(delegate.disc_count(), 2);
+            assert_eq!(delegate.row_count(), 5);
+            assert_eq!(delegate.track_index_for_row(0), None); // Disc 1 header
+            assert_eq!(delegate.track_index_for_row(1), Some(0));
+            assert_eq!(delegate.track_index_for_row(2), Some(1));
+            assert_eq!(delegate.track_index_for_row(3), None); // Disc 2 header
+            assert_eq!(delegate.track_index_for_row(4), Some(2));
+        });
     }
 }

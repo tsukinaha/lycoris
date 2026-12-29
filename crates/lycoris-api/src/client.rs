@@ -282,6 +282,16 @@ pub(crate) fn parse_track_item(item: &Value) -> Option<Track> {
         .get("durationInMillis")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let disc_number = attrs
+        .get("discNumber")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .and_then(|n| u16::try_from(n).ok());
+    let track_number = attrs
+        .get("trackNumber")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .and_then(|n| u16::try_from(n).ok());
     let cover_url = extract_artwork_url(attrs, 600);
     let audio_traits = attrs
         .get("audioTraits")
@@ -363,6 +373,8 @@ pub(crate) fn parse_track_item(item: &Value) -> Option<Track> {
         album,
         album_artist,
         album_mid,
+        disc_number,
+        track_number,
         cover_url,
         duration_seconds: (duration_ms + 500) / 1000,
     })

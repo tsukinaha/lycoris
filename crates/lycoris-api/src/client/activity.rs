@@ -261,6 +261,8 @@ mod tests {
             album: "Today Is A Beautiful Day".into(),
             album_artist: "supercell".into(),
             album_mid: "1546033772".into(),
+            disc_number: None,
+            track_number: None,
             cover_url: None,
             duration_seconds: 269,
         }

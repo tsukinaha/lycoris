@@ -15,9 +15,10 @@ pub(crate) fn is_ttml(raw: &str) -> bool {
 pub(crate) struct ParsedTtml {
     pub lines: Vec<LyricLine>,
     pub romanized_lines: Vec<LyricLine>,
+    pub synced: bool,
 }
 
-/// 解析 Apple Music TTML（逐字或逐行），同时提取内嵌及 `<iTunesMetadata>` 中的翻译与注音。
+/// 解析 Apple Music TTML（逐字、逐行或无时间戳纯文本），同时提取内嵌及 `<iTunesMetadata>` 中的翻译与注音。
 pub(crate) fn parse_ttml(raw: &str) -> ParsedTtml {
     let mut reader = Reader::from_str(raw);
     reader.config_mut().trim_text(false);
@@ -26,6 +27,8 @@ pub(crate) fn parse_ttml(raw: &str) -> ParsedTtml {
     let mut line_keys: Vec<Option<String>> = Vec::new();
     let mut meta_translations: HashMap<String, String> = HashMap::new();
     let mut meta_transliterations: HashMap<String, LyricLine> = HashMap::new();
+    let mut explicit_unsynced = false;
+    let mut has_timing = false;
 
     // 元数据状态
     let mut in_translations = false;
@@ -52,6 +55,13 @@ pub(crate) fn parse_ttml(raw: &str) -> ParsedTtml {
                 let raw_name = e.name();
                 let name = local_name(raw_name.as_ref());
                 match name {
+                    b"tt" => {
+                        if let Some(timing) = get_attr_local(&reader, e, b"timing")
+                            && timing.trim().eq_ignore_ascii_case("none")
+                        {
+                            explicit_unsynced = true;
+                        }
+                    }
                     b"translations" => in_translations = true,
                     b"transliterations" => in_transliterations = true,
                     b"text" if in_translations || in_transliterations => {
@@ -66,18 +76,30 @@ pub(crate) fn parse_ttml(raw: &str) -> ParsedTtml {
                         active_meta_span = begin.zip(end);
                     }
                     b"p" if !in_translations && !in_transliterations => {
-                        if let Some(begin) =
-                            get_attr(&reader, e, b"begin").and_then(|v| parse_ttml_time(&v))
-                        {
-                            in_p = true;
-                            p_start = begin;
-                            p_key = get_attr_local(&reader, e, b"key");
-                            p_text.clear();
-                            p_words.clear();
-                            p_inline_translation.clear();
-                            p_inline_roman.clear();
-                            span_stack.clear();
+                        let begin =
+                            get_attr(&reader, e, b"begin").and_then(|v| parse_ttml_time(&v));
+                        if begin.is_some() {
+                            has_timing = true;
                         }
+                        in_p = true;
+                        p_start = begin.unwrap_or(Duration::ZERO);
+                        p_key = get_attr_local(&reader, e, b"key");
+                        p_text.clear();
+                        p_words.clear();
+                        p_inline_translation.clear();
+                        p_inline_roman.clear();
+                        span_stack.clear();
+                    }
+                    b"br" if in_p => {
+                        flush_p_line(
+                            &mut lines,
+                            &mut line_keys,
+                            p_start,
+                            p_key.clone(),
+                            &mut p_text,
+                            &mut p_words,
+                            &mut p_inline_translation,
+                        );
                     }
                     b"span" if in_p => {
                         let role = match get_attr_local(&reader, e, b"role").as_deref() {
@@ -88,9 +110,26 @@ pub(crate) fn parse_ttml(raw: &str) -> ParsedTtml {
                         };
                         let begin = get_attr(&reader, e, b"begin").and_then(|v| parse_ttml_time(&v));
                         let end = get_attr(&reader, e, b"end").and_then(|v| parse_ttml_time(&v));
+                        if role == SpanRole::Normal && begin.is_some() {
+                            has_timing = true;
+                        }
                         span_stack.push((role, begin.zip(end)));
                     }
                     _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let raw_name = e.name();
+                if local_name(raw_name.as_ref()) == b"br" && in_p {
+                    flush_p_line(
+                        &mut lines,
+                        &mut line_keys,
+                        p_start,
+                        p_key.clone(),
+                        &mut p_text,
+                        &mut p_words,
+                        &mut p_inline_translation,
+                    );
                 }
             }
             Ok(Event::Text(ref e)) => {
@@ -202,22 +241,15 @@ pub(crate) fn parse_ttml(raw: &str) -> ParsedTtml {
                     }
                     b"p" if in_p => {
                         in_p = false;
-                        let (text, words) = trim_lyric_text(
-                            std::mem::take(&mut p_text),
-                            std::mem::take(&mut p_words),
+                        flush_p_line(
+                            &mut lines,
+                            &mut line_keys,
+                            p_start,
+                            p_key.take(),
+                            &mut p_text,
+                            &mut p_words,
+                            &mut p_inline_translation,
                         );
-                        if !text.is_empty() {
-                            let inline_trans = p_inline_translation.trim();
-                            let translation =
-                                (!inline_trans.is_empty()).then(|| inline_trans.to_owned());
-                            lines.push(LyricLine {
-                                start: p_start,
-                                text,
-                                words,
-                                translation,
-                            });
-                            line_keys.push(p_key.take());
-                        }
                     }
                     _ => {}
                 }
@@ -242,12 +274,40 @@ pub(crate) fn parse_ttml(raw: &str) -> ParsedTtml {
         }
     }
 
-    lines.sort_by_key(|line| line.start);
-    romanized_lines.sort_by_key(|line| line.start);
+    let synced = has_timing && !explicit_unsynced;
+    if synced {
+        lines.sort_by_key(|line| line.start);
+        romanized_lines.sort_by_key(|line| line.start);
+    }
 
     ParsedTtml {
         lines,
         romanized_lines,
+        synced,
+    }
+}
+
+fn flush_p_line(
+    lines: &mut Vec<LyricLine>,
+    line_keys: &mut Vec<Option<String>>,
+    start: Duration,
+    key: Option<String>,
+    p_text: &mut String,
+    p_words: &mut Vec<LyricWord>,
+    p_inline_translation: &mut String,
+) {
+    let (text, words) = trim_lyric_text(std::mem::take(p_text), std::mem::take(p_words));
+    let inline_trans_raw = std::mem::take(p_inline_translation);
+    if !text.is_empty() {
+        let inline_trans = inline_trans_raw.trim();
+        let translation = (!inline_trans.is_empty()).then(|| inline_trans.to_owned());
+        lines.push(LyricLine {
+            start,
+            text,
+            words,
+            translation,
+        });
+        line_keys.push(key);
     }
 }
 
@@ -385,5 +445,28 @@ mod tests {
         assert_eq!(second.start, Duration::from_millis(4_250));
         assert_eq!(second.text, "Line only");
         assert!(second.words.is_empty());
+        assert!(parsed.synced);
+    }
+
+    #[test]
+    fn parses_apple_unsynced_ttml_without_timestamps() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="None">
+  <body>
+    <div>
+      <p>白き翼を広げて</p>
+      <p>夜空へ舞い上がる<br/>風を越えて</p>
+      <p>永遠の彼方へ</p>
+    </div>
+  </body>
+</tt>"#;
+
+        let parsed = parse_ttml(ttml);
+        assert!(!parsed.synced);
+        let texts: Vec<&str> = parsed.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["白き翼を広げて", "夜空へ舞い上がる", "風を越えて", "永遠の彼方へ"]
+        );
     }
 }
