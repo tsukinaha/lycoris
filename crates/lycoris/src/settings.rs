@@ -12,7 +12,9 @@ use gpui::{Keystroke, WindowAppearance};
 use lycoris_api::{
     Quality, Track, UserPlaylist, UserPlaylistId, UserProfile, new_client_guid,
 };
-use lycoris_audio::DownloadPathStyle;
+use lycoris_audio::{
+    DownloadOptions, DownloadPathOptions, DownloadPathStyle, default_download_dir,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -520,6 +522,12 @@ pub struct AppSettings {
     pub(crate) shortcuts: Shortcuts,
     pub playback_quality: Quality,
     pub download_path_style: DownloadPathStyle,
+    pub download_dir: Option<String>,
+    pub download_concurrency: usize,
+    pub download_include_track_number: bool,
+    pub download_disc_subfolder: bool,
+    pub download_embed_lyrics: bool,
+    pub download_export_lrc: bool,
     pub sync_playback_history: bool,
     pub autoplay: bool,
     pub recent_searches: Vec<String>,
@@ -570,6 +578,12 @@ impl Default for AppSettings {
             shortcuts: Shortcuts::default(),
             playback_quality: Quality::default(),
             download_path_style: DownloadPathStyle::default(),
+            download_dir: None,
+            download_concurrency: 2,
+            download_include_track_number: false,
+            download_disc_subfolder: false,
+            download_embed_lyrics: true,
+            download_export_lrc: false,
             sync_playback_history: true,
             autoplay: true,
             recent_searches: Vec::new(),
@@ -620,6 +634,7 @@ impl AppSettings {
             .duration_ms
             .min(MAX_LYRIC_TRANSITION_MS);
         self.audio_cache_limit_gb = self.audio_cache_limit_gb.max(1);
+        self.download_concurrency = self.download_concurrency.clamp(1, 4);
         self.image_cache_capacity = self.image_cache_capacity.clamp(1, MAX_IMAGE_CACHE_CAPACITY);
         self.navigation_history_limit = self
             .navigation_history_limit
@@ -636,6 +651,35 @@ impl AppSettings {
             self.current_playback = None;
         }
         self
+    }
+
+    pub fn effective_download_dir(&self) -> PathBuf {
+        let Some(raw) = self
+            .download_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return default_download_dir();
+        };
+        if let Some(rest) = raw.strip_prefix("~/")
+            && let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+        {
+            return home.join(rest);
+        }
+        PathBuf::from(raw)
+    }
+
+    pub fn download_options(&self) -> DownloadOptions {
+        DownloadOptions {
+            path: DownloadPathOptions {
+                style: self.download_path_style,
+                include_track_number: self.download_include_track_number,
+                disc_subfolder: self.download_disc_subfolder,
+            },
+            embed_lyrics: self.download_embed_lyrics,
+            export_lrc: self.download_export_lrc,
+        }
     }
 
     pub fn record_recent_search(&mut self, query: &str) {
@@ -1178,6 +1222,12 @@ mod tests {
             },
             playback_quality: Quality::Aac,
             download_path_style: DownloadPathStyle::ArtistAlbumNested,
+            download_dir: None,
+            download_concurrency: 2,
+            download_include_track_number: false,
+            download_disc_subfolder: false,
+            download_embed_lyrics: true,
+            download_export_lrc: false,
             sync_playback_history: false,
             autoplay: true,
             recent_searches: Vec::new(),
@@ -1342,6 +1392,12 @@ mod tests {
             },
             playback_quality: Quality::HiResLossless,
             download_path_style: DownloadPathStyle::ArtistAlbumFlat,
+            download_dir: Some("/tmp/music".to_owned()),
+            download_concurrency: 3,
+            download_include_track_number: true,
+            download_disc_subfolder: true,
+            download_embed_lyrics: false,
+            download_export_lrc: true,
             sync_playback_history: false,
             autoplay: false,
             recent_searches: vec!["bach".to_owned()],

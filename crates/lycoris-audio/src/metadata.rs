@@ -46,14 +46,15 @@ impl CoverFormat {
     }
 }
 
-/// 将完整曲目元数据与封面图片写入指定 `.m4a` 文件（流式原子替换，不占用整文件内存）。
+/// 将完整曲目元数据、可选歌词与封面图片写入指定 `.m4a` 文件（流式原子替换，不占用整文件内存）。
 pub fn write_mp4_metadata(
     path: &Path,
     meta: &DownloadMetadata,
     cover_bytes: Option<&[u8]>,
+    lyrics: Option<&str>,
 ) -> Result<()> {
     let cover = cover_bytes.and_then(|bytes| CoverFormat::detect(bytes).map(|fmt| (bytes, fmt)));
-    let meta_box = build_meta_box(meta, cover);
+    let meta_box = build_meta_box(meta, cover, lyrics);
     if meta_box.is_empty() {
         return Ok(());
     }
@@ -200,7 +201,11 @@ fn build_text_item(atom: [u8; 4], text: &str) -> Option<Vec<u8>> {
     (!trimmed.is_empty()).then(|| build_ilst_item(atom, DATA_TYPE_UTF8, trimmed.as_bytes()))
 }
 
-fn build_meta_box(meta: &DownloadMetadata, cover: Option<(&[u8], CoverFormat)>) -> Vec<u8> {
+fn build_meta_box(
+    meta: &DownloadMetadata,
+    cover: Option<(&[u8], CoverFormat)>,
+    lyrics: Option<&str>,
+) -> Vec<u8> {
     let mut ilst_payload = Vec::new();
 
     if let Some(item) = build_text_item([0xA9, b'n', b'a', b'm'], &meta.title) {
@@ -269,6 +274,11 @@ fn build_meta_box(meta: &DownloadMetadata, cover: Option<(&[u8], CoverFormat)>) 
                 &[code],
             ));
         }
+    }
+    if let Some(text) = lyrics
+        && let Some(item) = build_text_item([0xA9, b'l', b'y', b'r'], text)
+    {
+        ilst_payload.extend_from_slice(&item);
     }
     if let Some((bytes, fmt)) = cover {
         ilst_payload.extend_from_slice(&build_ilst_item(*b"covr", fmt.data_type(), bytes));
@@ -422,6 +432,172 @@ fn adjust_chunk_offsets_in_container(
     Ok(())
 }
 
+/// 将 Apple Music TTML 歌词转换为 `(lrc_text, plain_text)`。
+/// 同步歌词自动输出 `[mm:ss.xx]词句` 格式；无时间轴的纯文本歌词按行输出。
+pub fn ttml_to_lrc_and_plain(ttml: &str) -> (Option<String>, Option<String>) {
+    let mut lrc_lines = Vec::new();
+    let mut plain_lines = Vec::new();
+    let mut rest = ttml;
+
+    while let Some(open_pos) = rest.find("<p") {
+        let after_p = &rest[open_pos + 2..];
+        let Some(first_ch) = after_p.chars().next() else {
+            break;
+        };
+        if !(first_ch == '>' || first_ch == '/' || first_ch.is_ascii_whitespace()) {
+            rest = after_p;
+            continue;
+        }
+        let Some(tag_end) = after_p.find('>') else {
+            break;
+        };
+        let attrs = &after_p[..tag_end];
+        let body_start = &after_p[tag_end + 1..];
+        if attrs.trim_end().ends_with('/') {
+            rest = body_start;
+            continue;
+        }
+        let Some(close_pos) = body_start.find("</p>") else {
+            break;
+        };
+        let body = &body_start[..close_pos];
+        rest = &body_start[close_pos + 4..];
+
+        let begin_ms = extract_xml_attr(attrs, "begin").and_then(parse_ttml_timestamp_ms);
+        let text = strip_xml_tags_to_lines(body);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            plain_lines.push(trimmed.to_owned());
+            if let Some(ms) = begin_ms {
+                let mins = ms / 60_000;
+                let secs = (ms % 60_000) / 1000;
+                let centis = (ms % 1000) / 10;
+                lrc_lines.push(format!("[{mins:02}:{secs:02}.{centis:02}]{trimmed}"));
+            } else {
+                lrc_lines.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    let lrc = (!lrc_lines.is_empty()).then(|| lrc_lines.join("\n"));
+    let plain = (!plain_lines.is_empty()).then(|| plain_lines.join("\n"));
+    (lrc, plain)
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=\"");
+    let start = attrs.find(&needle)? + needle.len();
+    let end = attrs[start..].find('"')?;
+    Some(&attrs[start..start + end])
+}
+
+fn parse_ttml_timestamp_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(secs_str) = s.strip_suffix('s') {
+        let secs: f64 = secs_str.parse().ok()?;
+        return Some((secs * 1000.0).round() as u64);
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.as_slice() {
+        [secs] => {
+            let v: f64 = secs.parse().ok()?;
+            Some((v * 1000.0).round() as u64)
+        }
+        [mins, secs] => {
+            let m: u64 = mins.parse().ok()?;
+            let sec: f64 = secs.parse().ok()?;
+            Some(m * 60_000 + (sec * 1000.0).round() as u64)
+        }
+        [hours, mins, secs] => {
+            let h: u64 = hours.parse().ok()?;
+            let m: u64 = mins.parse().ok()?;
+            let sec: f64 = secs.parse().ok()?;
+            Some(h * 3_600_000 + m * 60_000 + (sec * 1000.0).round() as u64)
+        }
+        _ => None,
+    }
+}
+
+fn strip_xml_tags_to_lines(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&unescape_xml_entities(&rest[..lt]));
+        let after = &rest[lt + 1..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let tag = after[..gt].trim();
+        let tag_lower = tag.to_ascii_lowercase();
+        if tag_lower == "br" || tag_lower == "br/" || tag_lower.starts_with("br ") {
+            out.push('\n');
+        } else if tag_lower.contains("x-translation") || tag_lower.contains("x-roman") {
+            // 跳过 TTML 内嵌的译文/罗马音 span，避免与主歌词粘连。
+            if !tag.ends_with('/')
+                && let Some(close_span) = after[gt + 1..].find("</span>")
+            {
+                rest = &after[gt + 1 + close_span + 7..];
+                continue;
+            }
+        }
+        rest = &after[gt + 1..];
+    }
+    out.push_str(&unescape_xml_entities(rest));
+    out
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Some(ch) = u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    out.push(ch);
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Some(ch) = entity[1..].parse::<u32>().ok().and_then(char::from_u32) {
+                    out.push(ch);
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,8 +730,9 @@ mod tests {
         };
 
         // 连续写入两次以验证覆盖已有 udta/meta 时不会重复或损坏容器。
-        write_mp4_metadata(&path, &meta, Some(&fake_jpeg))?;
-        write_mp4_metadata(&path, &meta, Some(&fake_jpeg))?;
+        let lyrics = "[00:12.34]星が瞬くこんな夜に";
+        write_mp4_metadata(&path, &meta, Some(&fake_jpeg), Some(lyrics))?;
+        write_mp4_metadata(&path, &meta, Some(&fake_jpeg), Some(lyrics))?;
 
         let file = File::open(&path)?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -602,11 +779,31 @@ mod tests {
         assert_eq!(tag_val(StandardTagKey::DiscNumber).as_deref(), Some("3"));
         assert_eq!(tag_val(StandardTagKey::DiscTotal).as_deref(), Some("3"));
         assert_eq!(tag_val(StandardTagKey::Copyright).as_deref(), Some("℗ 2012 TYPE-MOON"));
+        assert_eq!(tag_val(StandardTagKey::Lyrics).as_deref(), Some(lyrics));
         assert_eq!(visuals.len(), 1);
         assert_eq!(visuals[0].media_type, "image/jpeg");
         assert_eq!(&*visuals[0].data, fake_jpeg.as_slice());
 
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn converts_synced_and_unsynced_ttml_to_lrc_and_plain() {
+        let synced = r#"<tt><body><div>
+            <p begin="00:12.345" end="00:15.000"><span>Hello </span><span>&amp; World</span><span ttm:role="x-translation">你好世界</span></p>
+            <p begin="1:05.500" end="1:09.000">Second Line</p>
+        </div></body></tt>"#;
+        let (lrc, plain) = ttml_to_lrc_and_plain(synced);
+        assert_eq!(
+            lrc.as_deref(),
+            Some("[00:12.34]Hello & World\n[01:05.50]Second Line")
+        );
+        assert_eq!(plain.as_deref(), Some("Hello & World\nSecond Line"));
+
+        let unsynced = r#"<tt itunes:timing="None"><body><div><p>Line 1<br/>Line 2</p></div></body></tt>"#;
+        let (lrc, plain) = ttml_to_lrc_and_plain(unsynced);
+        assert_eq!(lrc.as_deref(), Some("Line 1\nLine 2"));
+        assert_eq!(plain.as_deref(), Some("Line 1\nLine 2"));
     }
 }

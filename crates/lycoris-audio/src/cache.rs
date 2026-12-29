@@ -106,7 +106,7 @@ pub(crate) struct PreparedStream {
 pub(crate) struct CachedAudioSource {
     inner: AudioSourceKind,
     complete_key: Option<String>,
-    _lease: CacheLease,
+    _lease: Option<CacheLease>,
 }
 
 enum AudioSourceKind {
@@ -261,7 +261,7 @@ impl AudioCache {
             source: CachedAudioSource {
                 inner: AudioSourceKind::File(BufReader::new(file)),
                 complete_key: Some(key),
-                _lease: lease,
+                _lease: Some(lease),
             },
             format_hint: "m4a",
             content_length: Some(size),
@@ -504,7 +504,7 @@ impl AudioCache {
             source: CachedAudioSource {
                 inner: AudioSourceKind::Streaming(stream_download),
                 complete_key: None,
-                _lease: lease,
+                _lease: Some(lease),
             },
             format_hint: "m4a",
             content_length: None,
@@ -709,12 +709,80 @@ impl DownloadPathStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DownloadPathOptions {
+    pub style: DownloadPathStyle,
+    pub include_track_number: bool,
+    pub disc_subfolder: bool,
+}
+
+pub fn prepare_local_file_stream(path: &Path) -> Result<PreparedStream> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("本地音频文件不存在：{}", path.display()))?;
+    if !meta.is_file() || meta.len() == 0 {
+        bail!("本地音频文件无效或为空：{}", path.display());
+    }
+    let file =
+        File::open(path).with_context(|| format!("无法打开本地音频文件 {}", path.display()))?;
+    let format_hint = match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mp3") => "mp3",
+        Some("flac") => "flac",
+        Some("wav") => "wav",
+        Some("ogg") => "ogg",
+        _ => "m4a",
+    };
+    Ok(PreparedStream {
+        source: CachedAudioSource {
+            inner: AudioSourceKind::File(BufReader::new(file)),
+            complete_key: None,
+            _lease: None,
+        },
+        format_hint,
+        content_length: Some(meta.len()),
+        cancellation: None,
+        pump_error: None,
+        init_probe_bytes: None,
+    })
+}
+
 pub fn track_download_path(
     base_dir: &Path,
     style: DownloadPathStyle,
     album_artist_override: Option<&str>,
     fallback_album: Option<&str>,
     track: &Track,
+) -> PathBuf {
+    track_download_path_with_options(
+        base_dir,
+        DownloadPathOptions {
+            style,
+            include_track_number: false,
+            disc_subfolder: false,
+        },
+        album_artist_override,
+        fallback_album,
+        track,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn track_download_path_with_options(
+    base_dir: &Path,
+    options: DownloadPathOptions,
+    album_artist_override: Option<&str>,
+    fallback_album: Option<&str>,
+    track: &Track,
+    track_number_override: Option<u16>,
+    disc_number_override: Option<u16>,
+    disc_total: Option<u16>,
 ) -> PathBuf {
     let artist_raw = album_artist_override
         .map(str::trim)
@@ -750,11 +818,25 @@ pub fn track_download_path(
         }
     };
     let title = sanitize_filename(&track.title);
-    let dir = match style {
+    let mut dir = match options.style {
         DownloadPathStyle::ArtistAlbumNested => base_dir.join(&artist).join(&album),
         DownloadPathStyle::ArtistAlbumFlat => base_dir.join(format!("{artist} - {album}")),
     };
-    dir.join(format!("{title}.m4a"))
+    let disc_num = disc_number_override.or(track.disc_number);
+    if options.disc_subfolder && (disc_total.unwrap_or(1) > 1 || disc_num.unwrap_or(1) > 1) {
+        dir = dir.join(format!("Disc {}", disc_num.unwrap_or(1)));
+    }
+    let track_num = track_number_override
+        .or(track.track_number)
+        .filter(|&n| n > 0);
+    let filename = if options.include_track_number
+        && let Some(num) = track_num
+    {
+        format!("{num:02} - {title}.m4a")
+    } else {
+        format!("{title}.m4a")
+    };
+    dir.join(filename)
 }
 
 fn copy_file_atomic(src: &Path, dest: &Path) -> Result<u64> {

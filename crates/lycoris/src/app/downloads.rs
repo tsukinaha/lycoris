@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+#[cfg(not(test))]
+use directories::ProjectDirs;
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme as _, Sizable as _, StyledExt as _,
@@ -16,8 +18,9 @@ use gpui_component::{
 };
 use lycoris_api::{Quality, Track, UserPlaylistId};
 use lycoris_audio::{
-    DownloadPathStyle, DownloadProgress, DownloadProgressCallback, default_download_dir,
+    DownloadPathStyle, DownloadProgress, DownloadProgressCallback,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -29,7 +32,25 @@ use crate::http::cached_image_source;
 use crate::icons::{MediaIcon, media_icon_hsla};
 use crate::runtime::RUNTIME;
 
-const MAX_CONCURRENT_DOWNLOADS: usize = 2;
+const MAX_PERSISTED_DOWNLOADS: usize = 500;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PersistedDownloadRecord {
+    track: Track,
+    desired_quality: Quality,
+    path_style: DownloadPathStyle,
+    path: PathBuf,
+    quality: Quality,
+    size_bytes: u64,
+    #[serde(default)]
+    reused_existing: bool,
+}
+
+#[cfg(not(test))]
+fn persisted_downloads_path() -> Option<PathBuf> {
+    ProjectDirs::from("dev", "lycoris", "Lycoris")
+        .map(|dirs| dirs.data_local_dir().join("downloads.json"))
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum DownloadFilterTab {
@@ -206,6 +227,96 @@ impl DownloadsState {
 
     pub(super) fn clear_finished(&mut self) {
         self.tasks.retain(|task| task.status.is_active());
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn load_persisted() -> Self {
+        let mut state = Self::default();
+        if let Some(path) = persisted_downloads_path() {
+            state.load_persisted_from(&path);
+        }
+        state
+    }
+
+    fn load_persisted_from(&mut self, path: &Path) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(records) = serde_json::from_str::<Vec<PersistedDownloadRecord>>(&raw) else {
+            return;
+        };
+        for record in records.into_iter().take(MAX_PERSISTED_DOWNLOADS) {
+            if !record.path.is_file() {
+                continue;
+            }
+            self.next_id = self.next_id.wrapping_add(1);
+            let id = self.next_id;
+            self.tasks.push(DownloadTask {
+                id,
+                track: record.track,
+                desired_quality: record.desired_quality,
+                path_style: record.path_style,
+                album_artist_override: None,
+                fallback_album: None,
+                batch_label: None,
+                batch_playlist_id: None,
+                status: DownloadTaskStatus::Completed {
+                    path: record.path,
+                    quality: record.quality,
+                    size_bytes: record.size_bytes,
+                    reused_existing: record.reused_existing,
+                },
+                progress: DownloadProgress {
+                    completed_segments: 1,
+                    total_segments: 1,
+                    bytes_written: record.size_bytes,
+                },
+                cancel: CancellationToken::new(),
+            });
+        }
+    }
+
+    pub(super) fn save_persisted(&self) {
+        #[cfg(not(test))]
+        if let Some(path) = persisted_downloads_path() {
+            self.save_persisted_to(&path);
+        }
+    }
+
+    fn save_persisted_to(&self, path: &Path) {
+        let mut records = Vec::new();
+        for task in &self.tasks {
+            if let DownloadTaskStatus::Completed {
+                path: file_path,
+                quality,
+                size_bytes,
+                reused_existing,
+            } = &task.status
+            {
+                records.push(PersistedDownloadRecord {
+                    track: task.track.clone(),
+                    desired_quality: task.desired_quality,
+                    path_style: task.path_style,
+                    path: file_path.clone(),
+                    quality: *quality,
+                    size_bytes: *size_bytes,
+                    reused_existing: *reused_existing,
+                });
+            }
+        }
+        if records.len() > MAX_PERSISTED_DOWNLOADS {
+            let drain = records.len() - MAX_PERSISTED_DOWNLOADS;
+            records.drain(0..drain);
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(&records) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
     }
 }
 
@@ -409,7 +520,16 @@ impl BrowserView {
             return;
         };
 
-        while self.downloads.running_count() < MAX_CONCURRENT_DOWNLOADS {
+        let (max_concurrency, dest_dir, download_options) = {
+            let settings = &self.preferences.read(cx).settings;
+            (
+                settings.download_concurrency.clamp(1, 4),
+                settings.effective_download_dir(),
+                settings.download_options(),
+            )
+        };
+
+        while self.downloads.running_count() < max_concurrency {
             let Some(task) = self
                 .downloads
                 .tasks
@@ -423,11 +543,12 @@ impl BrowserView {
             let task_id = task.id;
             let track = task.track.clone();
             let desired_quality = task.desired_quality;
-            let path_style = task.path_style;
+            let mut task_options = download_options;
+            task_options.path.style = task.path_style;
             let album_artist_override = task.album_artist_override.clone();
             let fallback_album = task.fallback_album.clone();
             let cancel = task.cancel.clone();
-            let dest_dir = default_download_dir();
+            let worker_dest_dir = dest_dir.clone();
 
             let (progress_tx, mut progress_rx) = mpsc::channel::<DownloadProgress>(4);
             let on_progress: DownloadProgressCallback = Arc::new(move |progress| {
@@ -439,14 +560,14 @@ impl BrowserView {
             let worker_credential = credential.clone();
             let worker_cancel = cancel.clone();
             let worker = RUNTIME.spawn(async move {
-                lycoris_audio::download_track_with_progress(
+                lycoris_audio::download_track_with_options(
                     &worker_cache,
                     &worker_client,
                     &worker_credential,
                     &track,
                     desired_quality,
-                    &dest_dir,
-                    path_style,
+                    &worker_dest_dir,
+                    task_options,
                     album_artist_override.as_deref(),
                     fallback_album.as_deref(),
                     Some(on_progress),
@@ -577,6 +698,7 @@ impl BrowserView {
                         }
                     }
 
+                    this.downloads.save_persisted();
                     this.pump_download_queue(cx);
                     cx.notify();
                 });
@@ -649,6 +771,7 @@ impl BrowserView {
                 self.downloads.tasks[pos].cancel.cancel();
             }
             self.downloads.tasks.remove(pos);
+            self.downloads.save_persisted();
             self.pump_download_queue(cx);
             cx.notify();
         }
@@ -656,6 +779,7 @@ impl BrowserView {
 
     pub(super) fn clear_finished_downloads(&mut self, cx: &mut Context<Self>) {
         self.downloads.clear_finished();
+        self.downloads.save_persisted();
         cx.notify();
     }
 
@@ -695,8 +819,10 @@ impl BrowserView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let scale = text_scale(cx);
-        let root_dir = default_download_dir();
-        let path_style = self.preferences.read(cx).settings.download_path_style;
+        let (root_dir, path_style) = {
+            let settings = &self.preferences.read(cx).settings;
+            (settings.effective_download_dir(), settings.download_path_style)
+        };
 
         let total_count = self.downloads.tasks.len();
         let active_count = self.downloads.active_count();
@@ -1078,9 +1204,42 @@ impl BrowserView {
                         })),
                 );
             }
-            DownloadTaskStatus::Completed { path, .. } => {
+            DownloadTaskStatus::Completed { path, quality, .. } => {
                 let open_path = path.clone();
+                let play_path = path.clone();
+                let play_track = task.track.clone();
+                let play_quality = *quality;
                 actions = actions
+                    .child(
+                        Button::new(("download-play-offline", task_id))
+                            .primary()
+                            .h(px(32.))
+                            .px_2p5()
+                            .tooltip("离线播放本地已下载文件")
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .text_size(TEXT_XS * scale.small)
+                                    .text_color(theme.primary_foreground)
+                                    .child(media_icon_hsla(
+                                        MediaIcon::Play,
+                                        theme.primary_foreground,
+                                        px(13.),
+                                    ))
+                                    .child("播放"),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.playback.update(cx, |playback, cx| {
+                                    playback.play_local_file(
+                                        play_track.clone(),
+                                        play_path.clone(),
+                                        play_quality,
+                                        cx,
+                                    );
+                                });
+                            })),
+                    )
                     .child(
                         Button::new(("download-open-dir", task_id))
                             .outline()
@@ -1229,5 +1388,94 @@ impl BrowserView {
             )
             .child(actions)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lycoris_api::{Quality, Track};
+    use lycoris_audio::DownloadPathStyle;
+
+    use super::{DownloadTaskStatus, DownloadsState};
+
+    #[test]
+    fn persisted_download_history_restores_existing_files_and_skips_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "lycoris-downloads-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let existing_file = dir.join("song.m4a");
+        std::fs::write(&existing_file, b"audio").unwrap();
+        let missing_file = dir.join("deleted.m4a");
+        let _ = std::fs::remove_file(&missing_file);
+        let json_path = dir.join("downloads.json");
+
+        let make_track = |mid: &str, title: &str| Track {
+            song_id: Some(1),
+            singer_id: None,
+            song_type: 0,
+            mid: mid.to_owned(),
+            media_mid: None,
+            audio_traits: vec![],
+            title: title.to_owned(),
+            artists: "Artist".to_owned(),
+            artist_details: vec![],
+            album: "Album".to_owned(),
+            album_artist: "Artist".to_owned(),
+            album_mid: String::new(),
+            disc_number: None,
+            track_number: None,
+            cover_url: None,
+            duration_seconds: 180,
+        };
+
+        let mut state = DownloadsState::default();
+        let id1 = state.push_task(
+            make_track("m1", "Keep Me"),
+            Quality::Lossless,
+            DownloadPathStyle::ArtistAlbumNested,
+            None,
+            None,
+            None,
+            None,
+        );
+        state.tasks.iter_mut().find(|t| t.id == id1).unwrap().status =
+            DownloadTaskStatus::Completed {
+                path: existing_file.clone(),
+                quality: Quality::Lossless,
+                size_bytes: 5,
+                reused_existing: false,
+            };
+        let id2 = state.push_task(
+            make_track("m2", "Missing"),
+            Quality::Aac,
+            DownloadPathStyle::ArtistAlbumFlat,
+            None,
+            None,
+            None,
+            None,
+        );
+        state.tasks.iter_mut().find(|t| t.id == id2).unwrap().status =
+            DownloadTaskStatus::Completed {
+                path: missing_file,
+                quality: Quality::Aac,
+                size_bytes: 10,
+                reused_existing: false,
+            };
+
+        state.save_persisted_to(&json_path);
+
+        let mut restored = DownloadsState::default();
+        restored.load_persisted_from(&json_path);
+        assert_eq!(restored.tasks.len(), 1);
+        assert_eq!(restored.tasks[0].track.mid, "m1");
+        assert!(matches!(
+            &restored.tasks[0].status,
+            DownloadTaskStatus::Completed { path, quality: Quality::Lossless, .. }
+                if path == &existing_file
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

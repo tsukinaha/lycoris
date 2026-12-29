@@ -374,7 +374,16 @@ impl BrowserView {
             liked_state_loading: HashSet::new(),
             liked_toggle_loading: HashSet::new(),
             pending_playlist_favorites: HashSet::new(),
-            downloads: DownloadsState::default(),
+            downloads: {
+                #[cfg(not(test))]
+                {
+                    DownloadsState::load_persisted()
+                }
+                #[cfg(test)]
+                {
+                    DownloadsState::default()
+                }
+            },
             album_resolve_generation: 0,
             resolved_track_albums: HashMap::new(),
             account_menu_open: false,

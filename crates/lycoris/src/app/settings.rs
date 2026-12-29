@@ -39,6 +39,7 @@ struct SettingsInputs {
     ui_font: Entity<InputState>,
     monospace_font: Entity<InputState>,
     lyric_font: Entity<InputState>,
+    download_dir: Entity<InputState>,
     audio_cache_limit: Entity<InputState>,
     image_cache_capacity: Entity<InputState>,
     navigation_history_limit: Entity<InputState>,
@@ -69,6 +70,11 @@ impl SettingsInputs {
             InputState::new(window, cx)
                 .default_value(settings.lyric_font_families.join(", "))
                 .placeholder("例如：LXGW WenKai, Noto Sans CJK JP")
+        });
+        let download_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(settings.download_dir.clone().unwrap_or_default())
+                .placeholder(default_download_dir().display().to_string())
         });
         let audio_cache_limit_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -133,6 +139,7 @@ impl SettingsInputs {
             ui_font: ui_font_input,
             monospace_font: monospace_font_input,
             lyric_font: lyric_font_input,
+            download_dir: download_dir_input,
             audio_cache_limit: audio_cache_limit_input,
             image_cache_capacity: image_cache_capacity_input,
             navigation_history_limit: navigation_history_limit_input,
@@ -195,6 +202,12 @@ pub(super) enum SettingsAction {
     WindowDecoration(WindowDecoration),
     Quality(Quality),
     DownloadPathStyle(DownloadPathStyle),
+    DownloadDir(Option<String>),
+    DownloadConcurrency(usize),
+    DownloadIncludeTrackNumber(bool),
+    DownloadDiscSubfolder(bool),
+    DownloadEmbedLyrics(bool),
+    DownloadExportLrc(bool),
     SyncPlaybackHistory(bool),
     ProgressRate(FrameRate),
     HighlightRate(FrameRate),
@@ -329,6 +342,7 @@ impl SettingsPage {
             &self.settings_inputs.ui_font,
             &self.settings_inputs.monospace_font,
             &self.settings_inputs.lyric_font,
+            &self.settings_inputs.download_dir,
             &self.settings_inputs.audio_cache_limit,
             &self.settings_inputs.image_cache_capacity,
             &self.settings_inputs.navigation_history_limit,
@@ -343,6 +357,15 @@ impl SettingsPage {
         ] {
             input.update(cx, |input, cx| input.attach_window(window, cx));
         }
+        self._input_subscriptions.push(cx.subscribe_in(
+            &self.settings_inputs.download_dir,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    this.apply_download_dir(window, cx);
+                }
+            },
+        ));
         self._input_subscriptions.push(cx.subscribe_in(
             &self.settings_inputs.duration_slider,
             window,
@@ -453,6 +476,21 @@ impl SettingsPage {
                 },
             ));
         }
+    }
+
+    fn apply_download_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .settings_inputs
+            .download_dir
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let value = (!raw.is_empty()).then_some(raw.clone());
+        self.settings_inputs
+            .download_dir
+            .update(cx, |input, cx| input.set_value(raw, window, cx));
+        cx.emit(SettingsAction::DownloadDir(value));
     }
 
     fn apply_audio_cache_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1142,16 +1180,124 @@ impl SettingsPage {
                     cx.emit(SettingsAction::DownloadPathStyle(style))
                 }))
         }));
+        let concurrency = settings.download_concurrency.clamp(1, 4);
+        let download_concurrency = segments(cx).children((1usize..=4).map(|count| {
+            segment(format!("download-concurrency-{count}"), concurrency == count, cx)
+                .sized_label(format!("{count} 首"), TEXT_SM * scale.body)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SettingsAction::DownloadConcurrency(count))
+                }))
+        }));
+        let sample_disc = if settings.download_disc_subfolder {
+            "Disc 1/"
+        } else {
+            ""
+        };
+        let sample_file = if settings.download_include_track_number {
+            "01 - 音乐.m4a"
+        } else {
+            "音乐.m4a"
+        };
+        let sample_rel = match settings.download_path_style {
+            DownloadPathStyle::ArtistAlbumNested => {
+                format!("歌手/专辑名/{sample_disc}{sample_file}")
+            }
+            DownloadPathStyle::ArtistAlbumFlat => {
+                format!("歌手 - 专辑名/{sample_disc}{sample_file}")
+            }
+        };
         let download_example = format!(
-            "保存至 {}/{}",
-            default_download_dir().display(),
-            settings.download_path_style.example_path()
+            "保存至 {}/{sample_rel}",
+            settings.effective_download_dir().display()
         );
+        let toggle_row = |id: &'static str,
+                          label: &'static str,
+                          checked: bool,
+                          action: fn(bool) -> SettingsAction| {
+            h_flex()
+                .justify_between()
+                .h(px(36.))
+                .text_size(TEXT_SM * scale.body)
+                .child(label)
+                .child(
+                    Switch::new(id)
+                        .accessibility_label(label)
+                        .checked(checked)
+                        .on_change(cx.listener(move |_, enabled: &bool, _, cx| {
+                            cx.emit(action(*enabled))
+                        })),
+                )
+        };
         let download = v_flex()
             .gap_3()
             .child(heading(MediaIcon::Download, "音乐下载", cx))
-            .child(field("目录结构", download_layout, cx))
-            .child(hint(download_example, cx));
+            .child(field(
+                "下载保存目录（留空使用默认目录）",
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.settings_inputs.download_dir)),
+                    )
+                    .child(
+                        Button::new("apply-download-dir")
+                            .outline()
+                            .sized_label("应用", TEXT_SM * scale.body)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_download_dir(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("reset-download-dir")
+                            .ghost()
+                            .sized_label("默认", TEXT_SM * scale.body)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings_inputs
+                                    .download_dir
+                                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                                cx.emit(SettingsAction::DownloadDir(None));
+                            })),
+                    ),
+                cx,
+            ))
+            .child(
+                grid(if narrow { 1 } else { 2 })
+                    .gap_4()
+                    .child(field("目录结构", download_layout, cx))
+                    .child(field("最大并发下载数", download_concurrency, cx)),
+            )
+            .child(hint(download_example, cx))
+            .child(
+                grid(if narrow { 1 } else { 2 })
+                    .gap_x_6()
+                    .gap_y_1()
+                    .child(toggle_row(
+                        "download-track-number",
+                        "文件名添加曲目号前缀",
+                        settings.download_include_track_number,
+                        SettingsAction::DownloadIncludeTrackNumber,
+                    ))
+                    .child(toggle_row(
+                        "download-disc-subfolder",
+                        "多碟专辑按 Disc N 分目录",
+                        settings.download_disc_subfolder,
+                        SettingsAction::DownloadDiscSubfolder,
+                    ))
+                    .child(toggle_row(
+                        "download-embed-lyrics",
+                        "内嵌歌词至音频标签 (©lyr)",
+                        settings.download_embed_lyrics,
+                        SettingsAction::DownloadEmbedLyrics,
+                    ))
+                    .child(toggle_row(
+                        "download-export-lrc",
+                        "同时导出同名 .lrc 歌词文件",
+                        settings.download_export_lrc,
+                        SettingsAction::DownloadExportLrc,
+                    )),
+            );
         v_flex()
             .gap_5()
             .child(
@@ -1740,6 +1886,67 @@ impl LyruneView {
                 }
                 self.preferences.update(cx, |preferences, cx| {
                     preferences.settings.download_path_style = *style;
+                    cx.notify();
+                });
+                self.preferences.read(cx).save();
+            }
+            SettingsAction::DownloadDir(dir) => {
+                if self.preferences.read(cx).settings.download_dir == *dir {
+                    return;
+                }
+                self.preferences.update(cx, |preferences, cx| {
+                    preferences.settings.download_dir = dir.clone();
+                    cx.notify();
+                });
+                self.preferences.read(cx).save();
+            }
+            SettingsAction::DownloadConcurrency(count) => {
+                let count = (*count).clamp(1, 4);
+                if self.preferences.read(cx).settings.download_concurrency == count {
+                    return;
+                }
+                self.preferences.update(cx, |preferences, cx| {
+                    preferences.settings.download_concurrency = count;
+                    cx.notify();
+                });
+                self.preferences.read(cx).save();
+            }
+            SettingsAction::DownloadIncludeTrackNumber(enabled) => {
+                if self.preferences.read(cx).settings.download_include_track_number == *enabled {
+                    return;
+                }
+                self.preferences.update(cx, |preferences, cx| {
+                    preferences.settings.download_include_track_number = *enabled;
+                    cx.notify();
+                });
+                self.preferences.read(cx).save();
+            }
+            SettingsAction::DownloadDiscSubfolder(enabled) => {
+                if self.preferences.read(cx).settings.download_disc_subfolder == *enabled {
+                    return;
+                }
+                self.preferences.update(cx, |preferences, cx| {
+                    preferences.settings.download_disc_subfolder = *enabled;
+                    cx.notify();
+                });
+                self.preferences.read(cx).save();
+            }
+            SettingsAction::DownloadEmbedLyrics(enabled) => {
+                if self.preferences.read(cx).settings.download_embed_lyrics == *enabled {
+                    return;
+                }
+                self.preferences.update(cx, |preferences, cx| {
+                    preferences.settings.download_embed_lyrics = *enabled;
+                    cx.notify();
+                });
+                self.preferences.read(cx).save();
+            }
+            SettingsAction::DownloadExportLrc(enabled) => {
+                if self.preferences.read(cx).settings.download_export_lrc == *enabled {
+                    return;
+                }
+                self.preferences.update(cx, |preferences, cx| {
+                    preferences.settings.download_export_lrc = *enabled;
                     cx.notify();
                 });
                 self.preferences.read(cx).save();

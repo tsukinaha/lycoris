@@ -15,11 +15,28 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub use cache::{
-    AudioCache, DownloadPathStyle, DownloadProgress, DownloadProgressCallback,
+    AudioCache, DownloadPathOptions, DownloadPathStyle, DownloadProgress, DownloadProgressCallback,
     audio_cache_limit_bytes, cache_key, default_download_dir, sanitize_filename,
-    track_download_path,
+    track_download_path, track_download_path_with_options,
 };
 pub use player::{AudioPlayer, PreparedPlayback};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadOptions {
+    pub path: DownloadPathOptions,
+    pub embed_lyrics: bool,
+    pub export_lrc: bool,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            path: DownloadPathOptions::default(),
+            embed_lyrics: true,
+            export_lrc: false,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct DownloadedTrack {
@@ -241,6 +258,45 @@ pub async fn download_track_with_progress(
     on_progress: Option<DownloadProgressCallback>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<DownloadedTrack> {
+    download_track_with_options(
+        audio_cache,
+        client,
+        credential,
+        track,
+        desired_quality,
+        dest_dir,
+        DownloadOptions {
+            path: DownloadPathOptions {
+                style: path_style,
+                include_track_number: false,
+                disc_subfolder: false,
+            },
+            embed_lyrics: true,
+            export_lrc: false,
+        },
+        album_artist_override,
+        fallback_album,
+        on_progress,
+        cancel,
+    )
+    .await
+}
+
+/// 完整下载选项入口：支持曲目号前缀、多碟 `Disc N/` 子目录、内嵌 `©lyr` 歌词以及额外导出 `.lrc` 文件。
+#[allow(clippy::too_many_arguments)]
+pub async fn download_track_with_options(
+    audio_cache: &AudioCache,
+    client: &ProtocolClient,
+    credential: &CredentialSession,
+    track: &Track,
+    desired_quality: Quality,
+    dest_dir: &Path,
+    download_options: DownloadOptions,
+    album_artist_override: Option<&str>,
+    fallback_album: Option<&str>,
+    on_progress: Option<DownloadProgressCallback>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<DownloadedTrack> {
     anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
 
     // 拉取完整曲目与专辑元数据（专辑艺人、曲目号/总曲目、碟号、作曲、流派、发行日期、版权、高清封面）。
@@ -281,12 +337,15 @@ pub async fn download_track_with_progress(
         .then_some(meta.album.as_str())
         .or(fallback_album);
 
-    let dest_path = track_download_path(
+    let dest_path = track_download_path_with_options(
         dest_dir,
-        path_style,
+        download_options.path,
         effective_album_artist,
         effective_fallback_album,
         track,
+        meta.track_number,
+        meta.disc_number,
+        meta.disc_total,
     );
     if let Ok(meta_fs) = std::fs::metadata(&dest_path)
         && meta_fs.is_file()
@@ -315,8 +374,18 @@ pub async fn download_track_with_progress(
             .copy_cached_to(track, expected_quality, &dest_path, cancel)
             .await?
     {
-        let size_bytes =
-            embed_metadata_best_effort(audio_cache, &dest_path, &meta, cancel, raw_size).await;
+        let size_bytes = embed_metadata_and_lyrics_best_effort(
+            audio_cache,
+            client,
+            credential,
+            track,
+            &dest_path,
+            &meta,
+            download_options,
+            cancel,
+            raw_size,
+        )
+        .await;
         if let Some(cb) = &on_progress {
             cb(DownloadProgress {
                 completed_segments: 1,
@@ -355,9 +424,18 @@ pub async fn download_track_with_progress(
             .await
         {
             Ok(raw_size) => {
-                let size_bytes =
-                    embed_metadata_best_effort(audio_cache, &dest_path, &meta, cancel, raw_size)
-                        .await;
+                let size_bytes = embed_metadata_and_lyrics_best_effort(
+                    audio_cache,
+                    client,
+                    credential,
+                    track,
+                    &dest_path,
+                    &meta,
+                    download_options,
+                    cancel,
+                    raw_size,
+                )
+                .await;
                 return Ok(DownloadedTrack {
                     path: dest_path,
                     quality: option.quality,
@@ -392,10 +470,14 @@ pub async fn download_track_with_progress(
                     .await
                 {
                     Ok(raw_size) => {
-                        let size_bytes = embed_metadata_best_effort(
+                        let size_bytes = embed_metadata_and_lyrics_best_effort(
                             audio_cache,
+                            client,
+                            credential,
+                            track,
                             &dest_path,
                             &meta,
+                            download_options,
                             cancel,
                             raw_size,
                         )
@@ -421,10 +503,15 @@ pub async fn download_track_with_progress(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Apple Music 未返回可下载的音源")))
 }
 
-async fn embed_metadata_best_effort(
+#[allow(clippy::too_many_arguments)]
+async fn embed_metadata_and_lyrics_best_effort(
     audio_cache: &AudioCache,
+    client: &ProtocolClient,
+    credential: &CredentialSession,
+    track: &Track,
     dest_path: &Path,
     meta: &DownloadMetadata,
+    options: DownloadOptions,
     cancel: &CancellationToken,
     fallback_size: u64,
 ) -> u64 {
@@ -435,6 +522,30 @@ async fn embed_metadata_best_effort(
         Some(url) => audio_cache.fetch_cover_cached(url, cancel).await,
         None => None,
     };
+    let (lrc_text, plain_lyrics) = if options.embed_lyrics || options.export_lrc {
+        match cancel
+            .run_until_cancelled(client.lyrics(credential, track))
+            .await
+        {
+            Some(Ok(res)) if !res.lyric.trim().is_empty() => {
+                metadata::ttml_to_lrc_and_plain(&res.lyric)
+            }
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    if options.export_lrc
+        && let Some(lrc) = lrc_text.as_deref()
+        && !lrc.is_empty()
+    {
+        let lrc_path = dest_path.with_extension("lrc");
+        let _ = std::fs::write(lrc_path, lrc);
+    }
+    let embedded_lyrics = options
+        .embed_lyrics
+        .then(|| lrc_text.or(plain_lyrics))
+        .flatten();
     let tag_path = dest_path.to_path_buf();
     let tag_meta = meta.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -442,6 +553,7 @@ async fn embed_metadata_best_effort(
             &tag_path,
             &tag_meta,
             cover.as_ref().map(|bytes| bytes.as_slice()),
+            embedded_lyrics.as_deref(),
         );
     })
     .await;

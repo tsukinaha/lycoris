@@ -1308,6 +1308,97 @@ impl Playback {
         cx.notify();
     }
 
+    pub(super) fn play_local_file(
+        &mut self,
+        track: Track,
+        path: std::path::PathBuf,
+        quality: Quality,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.audio.is_none() {
+            self.notify_error("没有可用的音频输出设备", cx);
+            cx.notify();
+            return;
+        }
+        if !path.is_file() {
+            self.notify_error(format!("本地音频文件不存在：{}", path.display()), cx);
+            return;
+        }
+        self.stop_source(SourceEnd::Finish(PlayEndReason::SelectedDifferentItem));
+        let mut queue = PlaybackQueue {
+            playlist_id: UserPlaylistId::Liked,
+            tracks: vec![Arc::new(track.clone())],
+            modified: true,
+            continuation: None,
+            shuffle_order: None,
+        };
+        queue.set_shuffle(self.state.shuffle, Some(0));
+        self.state.pending_restore = None;
+        self.state.replace_queue(queue);
+        self.state.available_qualities = vec![quality];
+        self.state.active_quality = quality;
+        self.state.location = None;
+        cx.emit(PlaybackEvent::CloseQualityMenu);
+
+        let (generation, presentation) =
+            self.state
+                .load
+                .start(0, true, cx.background_executor().now());
+        self.state.current_track = Some(0);
+        self.state.position = Duration::ZERO;
+        self.wake_playback_tick();
+        cx.emit(PlaybackEvent::TrackStarted {
+            mid: track.mid.clone(),
+            duration: Duration::from_secs(track.duration_seconds),
+            position: Duration::ZERO,
+            generation,
+        });
+        cx.notify();
+
+        let track_title = track.title.clone();
+        let cancel = self.state.load.cancel.clone();
+        let task = RUNTIME.spawn(async move {
+            lycoris_audio::PreparedPlayback::prepare_local_file(path, Duration::ZERO, &cancel).await
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = presentation.await;
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if !this.state.load.is_current(generation) {
+                    return;
+                }
+                this.state.load.clear();
+                match result.and_then(|playback| {
+                    this.state
+                        .audio
+                        .as_ref()
+                        .context("音频输出设备不可用")
+                        .and_then(|audio| audio.replace(playback, true))
+                }) {
+                    Ok(()) => {
+                        if let Some(audio) = &this.state.audio {
+                            audio.set_volume(this.preferences.read(cx).settings.volume);
+                        }
+                        this.state.started = true;
+                        this.wake_playback_tick();
+                    }
+                    Err(error) => {
+                        this.notify_error(format!("离线播放“{track_title}”失败：{error:#}"), cx);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    this.sync_mpris(true, cx);
+                    this.sync_inhibit();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn start_station_from_track(&mut self, seed: Track, cx: &mut Context<Self>) {
         let Some(credential) = self.account.read(cx).credential.clone() else {
             self.notify_error("请先登录 Apple Music", cx);

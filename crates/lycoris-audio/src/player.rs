@@ -54,6 +54,19 @@ impl PreparedPlayback {
         result.context("音频解码准备任务异常退出")?
     }
 
+    pub async fn prepare_local_file(
+        path: std::path::PathBuf,
+        resume_at: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        let stream = tokio::task::spawn_blocking(move || {
+            crate::cache::prepare_local_file_stream(&path)
+        })
+        .await
+        .context("打开本地音频文件任务异常退出")??;
+        Self::prepare(stream, resume_at, cancel).await
+    }
+
     pub(crate) fn invalid_audio(error: &anyhow::Error) -> bool {
         matches!(
             error.downcast_ref::<DecoderError>(),
