@@ -45,7 +45,7 @@ use self::{
     browser::{BrowserEvent, BrowserView},
     lyrics_loading::LyricsCache,
     lyrics_view::{
-        CollapseLyrics, LyricsContent, LyricsInput, LyricsView, combined_lyric_frame_interval,
+        LyricsAction, LyricsContent, LyricsInput, LyricsView, combined_lyric_frame_interval,
         lyrics_cover_size,
     },
     playback::{Playback, PlaybackEvent, PlaybackState},
@@ -422,8 +422,32 @@ impl LyruneView {
             cx.subscribe_in(
                 &self.lyrics_view,
                 window,
-                |this, _, _: &CollapseLyrics, window, cx| {
-                    this.set_cover_backdrop_expanded(false, window, cx);
+                |this, _, action: &LyricsAction, window, cx| match action {
+                    LyricsAction::Collapse => {
+                        this.set_cover_backdrop_expanded(false, window, cx);
+                    }
+                    LyricsAction::Seek(position) => {
+                        this.playback
+                            .update(cx, |playback, cx| playback.seek_to(*position, cx));
+                    }
+                    LyricsAction::ToggleTranslation => {
+                        this.preferences.update(cx, |preferences, cx| {
+                            preferences.settings.show_lyric_translation =
+                                !preferences.settings.show_lyric_translation;
+                            cx.notify();
+                        });
+                        this.preferences.read(cx).save();
+                        cx.notify();
+                    }
+                    LyricsAction::ToggleRuby => {
+                        this.preferences.update(cx, |preferences, cx| {
+                            preferences.settings.show_lyric_ruby =
+                                !preferences.settings.show_lyric_ruby;
+                            cx.notify();
+                        });
+                        this.preferences.read(cx).save();
+                        cx.notify();
+                    }
                 },
             ),
             cx.observe_keystrokes(|this, event, window, cx| {
@@ -906,6 +930,8 @@ impl LyruneView {
             font: preferences.fonts.lyrics.clone(),
             font_scale: settings.lyric_font_scale,
             line_spacing: settings.lyric_line_spacing,
+            show_translation: settings.show_lyric_translation,
+            show_ruby: settings.show_lyric_ruby,
             glow_percent: settings.lyric_glow_percent,
             background_blur_percent: settings.lyric_background_blur_percent,
             highlight_frame_rate: settings.lyric_highlight_frame_rate,
