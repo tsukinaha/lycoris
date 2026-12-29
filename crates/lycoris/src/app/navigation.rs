@@ -21,6 +21,7 @@ use super::{LIBRARY_CACHE_TTL, SEARCH_PAGE_SIZE, unix_timestamp_secs};
 pub(super) enum MainContent {
     Home,
     Charts,
+    Downloads,
     Search,
     Artist,
     ArtistAlbums,
@@ -465,6 +466,9 @@ pub(super) enum NavigationPage {
     Charts {
         scroll_offset: Pixels,
     },
+    Downloads {
+        scroll_offset: Pixels,
+    },
     Settings {
         tab: SettingsTab,
         scroll_offset: Pixels,
@@ -498,6 +502,7 @@ impl NavigationPage {
         match (self, other) {
             (Self::Home { .. }, Self::Home { .. })
             | (Self::Charts { .. }, Self::Charts { .. })
+            | (Self::Downloads { .. }, Self::Downloads { .. })
             | (Self::Settings { .. }, Self::Settings { .. }) => true,
             (Self::Search { query, .. }, Self::Search { query: other, .. }) => query == other,
             (Self::Artist { artist, .. }, Self::Artist { artist: other, .. })
@@ -652,6 +657,9 @@ impl BrowserView {
             MainContent::Charts => Some(NavigationPage::Charts {
                 scroll_offset: self.charts.scroll_handle.offset().y,
             }),
+            MainContent::Downloads => Some(NavigationPage::Downloads {
+                scroll_offset: self.downloads.scroll_handle.offset().y,
+            }),
             MainContent::Settings(ref page) => {
                 let page = page.read(cx);
                 Some(NavigationPage::Settings {
@@ -737,6 +745,19 @@ impl BrowserView {
                     .scroll_handle
                     .set_offset(gpui::point(px(0.), scroll_offset));
                 self.load_charts(false, cx);
+                cx.notify();
+            }
+            NavigationPage::Downloads { scroll_offset } => {
+                self.main_content = MainContent::Downloads;
+                self.search.resource = None;
+                self.artist.resource = None;
+                self.playlist.resource = None;
+                self.playlist_list.update(cx, |list, cx| {
+                    list.set_selected_index(None, window, cx);
+                });
+                self.downloads
+                    .scroll_handle
+                    .set_offset(gpui::point(px(0.), scroll_offset));
                 cx.notify();
             }
             NavigationPage::Home { scroll_offset } => {
@@ -901,9 +922,28 @@ impl BrowserView {
         self.apply_navigation_page(target, window, cx);
     }
 
+    pub(super) fn show_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = NavigationPage::Downloads {
+            scroll_offset: px(0.),
+        };
+        let current = self.current_navigation_page(cx);
+        self.record_navigation(current, &target, window, cx);
+        cx.emit(super::browser::BrowserEvent::CloseAccountMenu);
+        self.apply_navigation_page(target, window, cx);
+    }
+
     pub(super) fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings_tab(SettingsTab::Appearance, window, cx);
+    }
+
+    pub(super) fn show_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = NavigationPage::Settings {
-            tab: SettingsTab::Appearance,
+            tab,
             scroll_offset: px(0.),
         };
         let current = self.current_navigation_page(cx);

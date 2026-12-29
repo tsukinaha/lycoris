@@ -1186,11 +1186,7 @@ impl BrowserView {
         let owner_identity = owner.zip(owner_avatar_url);
         let has_tracks = !self.track_table.read(cx).delegate().tracks().is_empty();
         let favorite_button = self.favorite_button(&playlist.id, cx);
-        let batch_progress = self
-            .batch_download
-            .as_ref()
-            .filter(|b| b.playlist_id == playlist.id)
-            .map(|b| (b.completed, b.total));
+        let batch_progress = self.downloads.active_batch_progress(&playlist.id);
         let download_button = Button::new("download-all")
             .outline()
             .rounded(px(999.))

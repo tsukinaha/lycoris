@@ -283,12 +283,20 @@ impl AudioCache {
         track: &Track,
         option: &PlaybackOption,
         dest_path: &Path,
+        on_progress: Option<DownloadProgressCallback>,
         cancel: &CancellationToken,
     ) -> Result<u64> {
         if let Some(size) = self
             .copy_cached_to(track, option.quality, dest_path, cancel)
             .await?
         {
+            if let Some(cb) = &on_progress {
+                cb(DownloadProgress {
+                    completed_segments: 1,
+                    total_segments: 1,
+                    bytes_written: size,
+                });
+            }
             return Ok(size);
         }
 
@@ -312,7 +320,13 @@ impl AudioCache {
 
         let size = cancel
             .run_until_cancelled(tokio::task::spawn_blocking(move || {
-                let bytes = write_decrypted_hls_file(&dl_option, keys, &dl_dest, &dl_cancel)?;
+                let bytes = write_decrypted_hls_file(
+                    &dl_option,
+                    keys,
+                    &dl_dest,
+                    on_progress.as_deref(),
+                    &dl_cancel,
+                )?;
                 if !cache_final.exists()
                     && copy_file_atomic(&dl_dest, &cache_final).is_ok()
                 {
@@ -579,6 +593,25 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub completed_segments: usize,
+    pub total_segments: usize,
+    pub bytes_written: u64,
+}
+
+impl DownloadProgress {
+    pub fn fraction(self) -> f32 {
+        if self.total_segments == 0 {
+            0.0
+        } else {
+            (self.completed_segments as f32 / self.total_segments as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+pub type DownloadProgressCallback = Arc<dyn Fn(DownloadProgress) + Send + Sync>;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DownloadPathStyle {
@@ -673,12 +706,14 @@ fn write_decrypted_hls_file(
     option: &PlaybackOption,
     keys: TrackKeys,
     dest_path: &Path,
+    on_progress: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
     cancel: &CancellationToken,
 ) -> Result<u64> {
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("无法创建下载目录 {}", parent.display()))?;
     }
+    let total_segments = option.media.segments.len().max(1);
     let bootstrap = bootstrap_hls_stream(option, keys, cancel)?;
     let part_path = dest_path.with_extension(format!("m4a.{}.part", std::process::id()));
     let result = (|| -> Result<u64> {
@@ -692,6 +727,13 @@ fn write_decrypted_hls_file(
             writer.write_all(&bootstrap.first_segment)?;
             total += bootstrap.first_segment.len() as u64;
         }
+        if let Some(cb) = on_progress {
+            cb(DownloadProgress {
+                completed_segments: bootstrap.remaining_start.min(total_segments),
+                total_segments,
+                bytes_written: total,
+            });
+        }
         for (idx, seg) in option
             .media
             .segments
@@ -704,6 +746,13 @@ fn write_decrypted_hls_file(
             if !clear.is_empty() {
                 writer.write_all(&clear)?;
                 total += clear.len() as u64;
+            }
+            if let Some(cb) = on_progress {
+                cb(DownloadProgress {
+                    completed_segments: (idx + 1).min(total_segments),
+                    total_segments,
+                    bytes_written: total,
+                });
             }
         }
         writer.flush()?;

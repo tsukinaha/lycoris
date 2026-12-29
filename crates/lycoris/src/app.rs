@@ -6,6 +6,7 @@ mod animation;
 mod artist;
 mod browser;
 mod charts;
+mod downloads;
 mod home;
 mod lyrics_loading;
 mod lyrics_view;

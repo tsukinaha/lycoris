@@ -1,7 +1,6 @@
 //! 普通页面、导航历史、共享页面资源及其控件；歌词和播放控件是窗口中的独立兄弟视图。
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,14 +14,14 @@ use gpui_component::{
     v_flex,
 };
 use hashbrown::HashMap;
-use lycoris_api::{PlaylistPage, ProtocolClient, SearchAlbum, Track, UserPlaylist, UserPlaylistId};
+use lycoris_api::{PlaylistPage, ProtocolClient, SearchAlbum, Track, UserPlaylist};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 use super::{
     account::Account,
     artist::ArtistPageState,
     charts::ChartsPageState,
+    downloads::DownloadsState,
     home::HomePageState,
     navigation::{self, MainContent, NavigationHistory, PageResourceCache},
     navigation_view::{
@@ -42,13 +41,6 @@ use crate::{
     settings::{HomeEntry, LibraryCache},
     singleflight::SingleFlight,
 };
-
-pub(super) struct BatchDownloadState {
-    pub(super) playlist_id: UserPlaylistId,
-    pub(super) completed: usize,
-    pub(super) total: usize,
-    pub(super) cancel: CancellationToken,
-}
 
 pub(super) enum BrowserEvent {
     ToggleAccountMenu,
@@ -83,8 +75,7 @@ pub(super) struct BrowserView {
     pub(super) liked_state_loading: HashSet<String>,
     pub(super) liked_toggle_loading: HashSet<String>,
     pub(super) pending_playlist_favorites: HashSet<FavoriteTarget>,
-    pub(super) downloading_tracks: HashSet<String>,
-    pub(super) batch_download: Option<BatchDownloadState>,
+    pub(super) downloads: DownloadsState,
     album_resolve_generation: u64,
     resolved_track_albums: HashMap<String, UserPlaylist>,
     pub(super) account: Entity<Account>,
@@ -320,8 +311,7 @@ impl BrowserView {
             liked_state_loading: HashSet::new(),
             liked_toggle_loading: HashSet::new(),
             pending_playlist_favorites: HashSet::new(),
-            downloading_tracks: HashSet::new(),
-            batch_download: None,
+            downloads: DownloadsState::default(),
             album_resolve_generation: 0,
             resolved_track_albums: HashMap::new(),
             account_menu_open: false,
@@ -365,6 +355,7 @@ impl BrowserView {
                     NavigationAction::Back => this.navigate_back(window, cx),
                     NavigationAction::Forward => this.navigate_forward(window, cx),
                     NavigationAction::Home => this.show_home(window, cx),
+                    NavigationAction::Downloads => this.show_downloads(window, cx),
                     NavigationAction::Settings => this.show_settings(window, cx),
                     NavigationAction::SubmitSearch => this.submit_search(window, cx),
                     NavigationAction::ToggleAccount => cx.emit(BrowserEvent::ToggleAccountMenu),
@@ -388,12 +379,9 @@ impl BrowserView {
     }
 
     pub(super) fn cancel_downloads(&mut self) {
-        self.downloading_tracks.clear();
+        self.downloads.cancel_all();
         self.album_resolve_generation = self.album_resolve_generation.wrapping_add(1);
         self.resolved_track_albums.clear();
-        if let Some(batch) = self.batch_download.take() {
-            batch.cancel.cancel();
-        }
     }
 
     pub(super) fn open_track_album(
@@ -491,255 +479,6 @@ impl BrowserView {
         .detach();
     }
 
-    pub(super) fn download_single_track(&mut self, track: Track, cx: &mut Context<Self>) {
-        if track.mid.is_empty() {
-            self.notify_error(format!("曲目“{}”缺少 Apple Music ID，无法下载", track.title), cx);
-            return;
-        }
-        if !self.downloading_tracks.insert(track.mid.clone()) {
-            self.notify_info(format!("“{}”正在下载中…", track.title), cx);
-            return;
-        }
-        let Some(credential) = self.account.read(cx).credential.clone() else {
-            self.downloading_tracks.remove(&track.mid);
-            self.notify_error("请先登录 Apple Music", cx);
-            return;
-        };
-        let Some(client) = self.protocol_client.clone() else {
-            self.downloading_tracks.remove(&track.mid);
-            self.notify_error("Apple Music 客户端不可用", cx);
-            return;
-        };
-        let Some(audio_cache) = self.playback.read(cx).audio_cache.clone() else {
-            self.downloading_tracks.remove(&track.mid);
-            self.notify_error("音频缓存不可用，无法下载", cx);
-            return;
-        };
-        let (desired_quality, path_style) = {
-            let settings = &self.preferences.read(cx).settings;
-            (settings.playback_quality, settings.download_path_style)
-        };
-        let dest_dir = lycoris_audio::default_download_dir();
-        let mid = track.mid.clone();
-        let title = track.title.clone();
-        self.notify_info(
-            format!("开始下载“{title}”（{}）…", desired_quality.label()),
-            cx,
-        );
-        cx.notify();
-
-        let task = crate::runtime::RUNTIME.spawn(async move {
-            let cancel = CancellationToken::new();
-            lycoris_audio::download_track(
-                &audio_cache,
-                &client,
-                &credential,
-                &track,
-                desired_quality,
-                &dest_dir,
-                path_style,
-                None,
-                &cancel,
-            )
-            .await
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = task.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.downloading_tracks.remove(&mid);
-                match result {
-                    Ok(done) => {
-                        let prefix = if done.reused_existing {
-                            "本地已存在"
-                        } else {
-                            "下载完成"
-                        };
-                        this.notify_success(
-                            format!(
-                                "{prefix}（{}）：{}",
-                                done.quality.badge_label(),
-                                done.path.display()
-                            ),
-                            cx,
-                        );
-                    }
-                    Err(error) => {
-                        this.notify_error(format!("下载“{title}”失败：{error:#}"), cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn toggle_playlist_download(&mut self, cx: &mut Context<Self>) {
-        let Some(playlist) = self.playlist.selected.clone() else {
-            return;
-        };
-        if let Some(active) = &self.batch_download
-            && active.playlist_id == playlist.id
-        {
-            if let Some(batch) = self.batch_download.take() {
-                batch.cancel.cancel();
-                self.notify_info(format!("已取消下载“{}”", playlist.title), cx);
-            }
-            cx.notify();
-            return;
-        }
-        if self.batch_download.is_some() {
-            self.notify_info("已有其他批量下载任务正在进行，请稍候或先取消当前任务", cx);
-            return;
-        }
-        let tracks: Vec<Track> = self
-            .track_table
-            .read(cx)
-            .delegate()
-            .tracks()
-            .iter()
-            .map(|t| t.as_ref().clone())
-            .collect();
-        if tracks.is_empty() {
-            self.notify_error("当前列表暂无可下载曲目", cx);
-            return;
-        }
-        let Some(credential) = self.account.read(cx).credential.clone() else {
-            self.notify_error("请先登录 Apple Music", cx);
-            return;
-        };
-        let Some(client) = self.protocol_client.clone() else {
-            self.notify_error("Apple Music 客户端不可用", cx);
-            return;
-        };
-        let Some(audio_cache) = self.playback.read(cx).audio_cache.clone() else {
-            self.notify_error("音频缓存不可用，无法下载", cx);
-            return;
-        };
-
-        let total = tracks.len();
-        let (desired_quality, path_style) = {
-            let settings = &self.preferences.read(cx).settings;
-            (settings.playback_quality, settings.download_path_style)
-        };
-        let dest_dir = lycoris_audio::default_download_dir();
-        let collection_name = playlist.title.clone();
-        let playlist_id = playlist.id.clone();
-        let cancel = CancellationToken::new();
-        self.batch_download = Some(BatchDownloadState {
-            playlist_id: playlist_id.clone(),
-            completed: 0,
-            total,
-            cancel: cancel.clone(),
-        });
-        self.notify_info(
-            format!(
-                "开始批量下载“{collection_name}”（共 {total} 首，{}）…",
-                desired_quality.label()
-            ),
-            cx,
-        );
-        cx.notify();
-
-        let (progress_tx, mut progress_rx) = mpsc::channel::<(usize, bool)>(8);
-        let worker_cancel = cancel.clone();
-        let worker_collection = collection_name.clone();
-        let worker_dest_dir = dest_dir.clone();
-        let worker = crate::runtime::RUNTIME.spawn(async move {
-            let mut succeeded = 0usize;
-            let mut failed = 0usize;
-            let mut common_dir: Option<Option<PathBuf>> = None;
-            for (idx, track) in tracks.iter().enumerate() {
-                if worker_cancel.is_cancelled() {
-                    break;
-                }
-                let result = lycoris_audio::download_track(
-                    &audio_cache,
-                    &client,
-                    &credential,
-                    track,
-                    desired_quality,
-                    &worker_dest_dir,
-                    path_style,
-                    Some(&worker_collection),
-                    &worker_cancel,
-                )
-                .await;
-                let ok = match result {
-                    Ok(done) => {
-                        if let Some(parent) = done.path.parent() {
-                            match &mut common_dir {
-                                None => common_dir = Some(Some(parent.to_path_buf())),
-                                Some(Some(existing)) if existing != parent => {
-                                    common_dir = Some(None);
-                                }
-                                _ => {}
-                            }
-                        }
-                        true
-                    }
-                    Err(_) => false,
-                };
-                if ok {
-                    succeeded += 1;
-                } else if !worker_cancel.is_cancelled() {
-                    failed += 1;
-                }
-                let _ = progress_tx.send((idx + 1, ok)).await;
-            }
-            let saved_dir = common_dir.flatten().unwrap_or(worker_dest_dir);
-            (succeeded, failed, worker_cancel.is_cancelled(), saved_dir)
-        });
-
-        cx.spawn(async move |this, cx| {
-            while let Some((completed, _)) = progress_rx.recv().await {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(batch) = &mut this.batch_download
-                        && batch.playlist_id == playlist_id
-                    {
-                        batch.completed = completed;
-                        cx.notify();
-                    }
-                });
-            }
-            let Ok((succeeded, failed, cancelled, saved_dir)) = worker.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this
-                    .batch_download
-                    .as_ref()
-                    .is_some_and(|b| b.playlist_id == playlist_id)
-                {
-                    this.batch_download = None;
-                }
-                if !cancelled {
-                    if failed == 0 {
-                        this.notify_success(
-                            format!(
-                                "“{collection_name}”全部 {succeeded} 首已下载至 {}",
-                                saved_dir.display()
-                            ),
-                            cx,
-                        );
-                    } else {
-                        this.notify_info(
-                            format!(
-                                "“{collection_name}”下载完成：成功 {succeeded} 首，失败 {failed} 首（保存至 {}）",
-                                saved_dir.display()
-                            ),
-                            cx,
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn listen_for_load_more(
         mut receiver: mpsc::Receiver<()>,
         load_more: fn(&mut Self, &mut Context<Self>),
@@ -768,6 +507,8 @@ pub(super) fn browsing_area(
     let sidebar = view.sidebar_view.clone();
     let input = NavigationInput {
         home_selected: view.main_content == MainContent::Home,
+        downloads_selected: view.main_content == MainContent::Downloads,
+        active_downloads: view.downloads.active_count(),
         show_home_button: preferences.read(cx).settings.home_entry == HomeEntry::Button,
         can_navigate_back: !view.navigation_history.back.is_empty(),
         can_navigate_forward: !view.navigation_history.forward.is_empty(),
@@ -873,6 +614,7 @@ impl Render for BrowserView {
             MainContent::Charts => {
                 self.render_charts(compact, narrow, self.content_width, scale_factor, cx)
             }
+            MainContent::Downloads => self.render_downloads(compact, narrow, scale_factor, cx),
             MainContent::Search => self.render_search(narrow, self.content_width, window, cx),
             MainContent::Artist => {
                 self.render_artist_content(compact, narrow, scale_factor, self.content_width, cx)
@@ -2653,5 +2395,117 @@ mod tests {
             assert_eq!(selected.id, resolved_album.id);
             assert_eq!(selected.title, "Today Is A Beautiful Day");
         });
+    }
+
+    #[gpui::test]
+    fn test_downloads_page_renders_tasks_and_navigation(cx: &mut TestAppContext) {
+        use std::path::PathBuf;
+
+        use gpui::{Modifiers, size};
+        use lycoris_api::{Quality, Track, UserPlaylistId};
+        use lycoris_audio::{DownloadPathStyle, DownloadProgress};
+
+        use crate::app::downloads::{DownloadFilterTab, DownloadTaskStatus};
+
+        cx.update(gpui_component::init);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            window.set_rem_size(px(14.));
+            TestBrowser {
+                browser: new_browser(window, cx),
+                reveal: 0.,
+                hidden: false,
+            }
+        });
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        let browser = host.read_with(cx, |host, _| host.browser.clone());
+
+        let track: Track = serde_json::from_value(serde_json::json!({
+            "mid": "1440868899",
+            "title": "星が瞬くこんな夜に",
+            "artists": "supercell",
+            "album": "Today Is A Beautiful Day",
+            "album_mid": "1536412345",
+            "duration_seconds": 269,
+        }))
+        .unwrap();
+
+        let (id1, id2) = cx.update(|window, cx| {
+            let ids = browser.update(cx, |browser, cx| {
+                let batch_id = UserPlaylistId::Album {
+                    mid: "1536412345".into(),
+                };
+                let id1 = browser.downloads.push_task(
+                    track.clone(),
+                    Quality::Lossless,
+                    DownloadPathStyle::ArtistAlbumNested,
+                    None,
+                    Some(batch_id.clone()),
+                );
+                let id2 = browser.downloads.push_task(
+                    track.clone(),
+                    Quality::HiResLossless,
+                    DownloadPathStyle::ArtistAlbumFlat,
+                    None,
+                    Some(batch_id.clone()),
+                );
+                browser.downloads.tasks[0].status = DownloadTaskStatus::Downloading;
+                browser.downloads.tasks[0].progress = DownloadProgress {
+                    completed_segments: 5,
+                    total_segments: 10,
+                    bytes_written: 12 * 1024 * 1024,
+                };
+                browser.downloads.tasks[1].status = DownloadTaskStatus::Completed {
+                    path: PathBuf::from("/tmp/Lycoris/supercell - Today Is A Beautiful Day/星が瞬くこんな夜に.m4a"),
+                    quality: Quality::HiResLossless,
+                    size_bytes: 42 * 1024 * 1024,
+                    reused_existing: false,
+                };
+                assert_eq!(browser.downloads.active_count(), 1);
+                assert_eq!(browser.downloads.completed_count(), 1);
+                assert_eq!(
+                    browser.downloads.active_batch_progress(&batch_id),
+                    Some((1, 2))
+                );
+                browser.show_downloads(window, cx);
+                (id1, id2)
+            });
+            window.draw(cx).clear(cx);
+            ids
+        });
+
+        assert_eq!((id1, id2), (1, 2));
+        assert!(cx.debug_bounds("downloads-page").is_some());
+        assert!(cx.debug_bounds("download-task-row-1").is_some());
+        assert!(cx.debug_bounds("download-task-row-2").is_some());
+
+        // 切换到“进行中”标签应仅显示未完成任务。
+        cx.update(|window, cx| {
+            browser.update(cx, |browser, cx| {
+                browser.downloads.active_tab = DownloadFilterTab::Active;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("download-task-row-1").is_some());
+        assert!(cx.debug_bounds("download-task-row-2").is_none());
+
+        // 取消全部并清除已结束任务。
+        cx.update(|window, cx| {
+            browser.update(cx, |browser, cx| {
+                browser.downloads.active_tab = DownloadFilterTab::All;
+                browser.cancel_all_active_downloads(cx);
+                assert_eq!(browser.downloads.active_count(), 0);
+                assert_eq!(browser.downloads.failed_count(), 1);
+                browser.clear_finished_downloads(cx);
+                assert!(browser.downloads.tasks.is_empty());
+                browser.navigate_back(window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        browser.read_with(cx, |browser, _| {
+            assert!(browser.main_content == MainContent::Home);
+        });
+        // 避免未使用的 Modifiers 告警
+        let _ = Modifiers::none();
     }
 }

@@ -11,8 +11,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub use cache::{
-    AudioCache, DownloadPathStyle, audio_cache_limit_bytes, cache_key, default_download_dir,
-    sanitize_filename, track_download_path,
+    AudioCache, DownloadPathStyle, DownloadProgress, DownloadProgressCallback,
+    audio_cache_limit_bytes, cache_key, default_download_dir, sanitize_filename,
+    track_download_path,
 };
 pub use player::{AudioPlayer, PreparedPlayback};
 
@@ -203,6 +204,35 @@ pub async fn download_track(
     fallback_album: Option<&str>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<DownloadedTrack> {
+    download_track_with_progress(
+        audio_cache,
+        client,
+        credential,
+        track,
+        desired_quality,
+        dest_dir,
+        path_style,
+        fallback_album,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// 与 [`download_track`] 相同，但在每个 HLS 分片写入时回调实时下载进度。
+#[allow(clippy::too_many_arguments)]
+pub async fn download_track_with_progress(
+    audio_cache: &AudioCache,
+    client: &ProtocolClient,
+    credential: &CredentialSession,
+    track: &Track,
+    desired_quality: Quality,
+    dest_dir: &Path,
+    path_style: DownloadPathStyle,
+    fallback_album: Option<&str>,
+    on_progress: Option<DownloadProgressCallback>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<DownloadedTrack> {
     anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
 
     let dest_path = track_download_path(dest_dir, path_style, fallback_album, track);
@@ -210,6 +240,13 @@ pub async fn download_track(
         && meta.is_file()
         && meta.len() > 0
     {
+        if let Some(cb) = &on_progress {
+            cb(DownloadProgress {
+                completed_segments: 1,
+                total_segments: 1,
+                bytes_written: meta.len(),
+            });
+        }
         return Ok(DownloadedTrack {
             path: dest_path,
             quality: track
@@ -226,6 +263,13 @@ pub async fn download_track(
             .copy_cached_to(track, expected_quality, &dest_path, cancel)
             .await?
     {
+        if let Some(cb) = &on_progress {
+            cb(DownloadProgress {
+                completed_segments: 1,
+                total_segments: 1,
+                bytes_written: size_bytes,
+            });
+        }
         return Ok(DownloadedTrack {
             path: dest_path,
             quality: expected_quality,
@@ -246,7 +290,14 @@ pub async fn download_track(
             continue;
         };
         match audio_cache
-            .download_hls_to_file(credential, track, option, &dest_path, cancel)
+            .download_hls_to_file(
+                credential,
+                track,
+                option,
+                &dest_path,
+                on_progress.clone(),
+                cancel,
+            )
             .await
         {
             Ok(size_bytes) => {
@@ -273,7 +324,14 @@ pub async fn download_track(
                     }
                 };
                 match audio_cache
-                    .download_hls_to_file(credential, track, &cenc_opt, &dest_path, cancel)
+                    .download_hls_to_file(
+                        credential,
+                        track,
+                        &cenc_opt,
+                        &dest_path,
+                        on_progress.clone(),
+                        cancel,
+                    )
                     .await
                 {
                     Ok(size_bytes) => {

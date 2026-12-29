@@ -25,6 +25,8 @@ use crate::{
 #[derive(PartialEq)]
 pub(super) struct NavigationInput {
     pub(super) home_selected: bool,
+    pub(super) downloads_selected: bool,
+    pub(super) active_downloads: usize,
     pub(super) show_home_button: bool,
     pub(super) can_navigate_back: bool,
     pub(super) can_navigate_forward: bool,
@@ -35,6 +37,7 @@ pub(super) enum NavigationAction {
     Back,
     Forward,
     Home,
+    Downloads,
     Settings,
     SubmitSearch,
     ToggleAccount,
@@ -78,6 +81,8 @@ impl NavigationView {
             search_input,
             input: NavigationInput {
                 home_selected: true,
+                downloads_selected: false,
+                active_downloads: 0,
                 show_home_button: true,
                 can_navigate_back: false,
                 can_navigate_forward: false,
@@ -317,6 +322,67 @@ impl Render for NavigationView {
                     ),
             );
         let account = self.render_account(scale_factor, cx);
+        let downloads_selected = self.input.downloads_selected;
+        let active_downloads = self.input.active_downloads;
+        let downloads_tooltip = if active_downloads > 0 {
+            format!("下载任务（{active_downloads} 个进行中）")
+        } else {
+            "下载任务".to_owned()
+        };
+        let downloads_button = div()
+            .relative()
+            .size(px(44.))
+            .flex_shrink_0()
+            .child(
+                Button::new("open-downloads")
+                    .debug_selector(|| "open-downloads".into())
+                    .ghost()
+                    .rounded(px(999.))
+                    .size(px(44.))
+                    .p_0()
+                    .tooltip(downloads_tooltip)
+                    .child(media_icon_hsla(
+                        MediaIcon::Download,
+                        if downloads_selected || active_downloads > 0 {
+                            theme.primary
+                        } else {
+                            theme.secondary_foreground
+                        },
+                        px(21.),
+                    ))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(NavigationAction::Downloads))),
+            )
+            .when(active_downloads > 0, |this| {
+                let badge = if active_downloads > 99 {
+                    "99+".to_owned()
+                } else {
+                    active_downloads.to_string()
+                };
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(3.))
+                        .min_w(px(16.))
+                        .h(px(16.))
+                        .px_1()
+                        .rounded(px(999.))
+                        .bg(theme.primary)
+                        .text_color(theme.primary_foreground)
+                        .text_size(px(10.))
+                        .font_semibold()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(badge),
+                )
+            });
+        let right_actions = h_flex()
+            .gap_1()
+            .items_center()
+            .flex_shrink_0()
+            .child(downloads_button)
+            .child(div().size(px(44.)).flex_shrink_0().child(account));
         div()
             .relative()
             .refine_style(&Self::layout(narrow))
@@ -329,7 +395,7 @@ impl Render for NavigationView {
                             .gap_2()
                             .child(history_navigation.flex_shrink_0())
                             .child(navigation)
-                            .child(div().size(px(44.)).flex_shrink_0().child(account))
+                            .child(right_actions)
                             .child(div().w(px(108.)).flex_shrink_0()),
                     )
                 } else {
@@ -353,8 +419,7 @@ impl Render for NavigationView {
                                 .absolute()
                                 .top(px(17.))
                                 .right(px(24.))
-                                .size(px(44.))
-                                .child(account),
+                                .child(right_actions),
                         )
                 }
             })
