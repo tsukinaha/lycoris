@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui::{prelude::*, *};
 use gpui_component::{
     ResizableState, h_resizable,
-    input::InputState,
+    input::{InputEvent, InputState},
     list::ListState,
     resizable_panel,
     table::{TableEvent, TableState},
@@ -69,6 +69,10 @@ pub(super) struct BrowserView {
     pub(super) search_card_grid: Entity<ListState<SearchCardGridDelegate>>,
     pub(super) artist_album_grid: Entity<ListState<SearchCardGridDelegate>>,
     pub(super) search_input: Entity<InputState>,
+    pub(super) playlist_filter_input: Entity<InputState>,
+    search_hints_generation: u64,
+    pub(super) search_hints: Vec<String>,
+    pub(super) search_hints_open: bool,
     pub(super) library_cache: LibraryCache,
     pub(super) page_resource_cache: PageResourceCache,
     pub(super) liked_tracks: HashMap<String, bool>,
@@ -114,6 +118,11 @@ impl BrowserView {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("想播放什么？")
+                .context_menu(false)
+        });
+        let playlist_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("筛选曲目…")
                 .context_menu(false)
         });
         // Delegate 只发出交互/补页信号；这里把信号接回应用实体，避免控件直接管理网络状态。
@@ -240,6 +249,20 @@ impl BrowserView {
                     this.select_artist_track(Some(*index), cx);
                 }
             }),
+            cx.subscribe(
+                &playlist_filter_input,
+                |this, input, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let query = input.read(cx).value().to_string();
+                        this.track_table.update(cx, |table, cx| {
+                            if table.delegate_mut().set_filter_query(&query) {
+                                table.refresh(cx);
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+            ),
         ];
         Self::listen_for_load_more(load_more_receiver, Self::load_playlist_page, cx);
         Self::listen_for_load_more(search_load_more_receiver, Self::load_more_search, cx);
@@ -282,6 +305,13 @@ impl BrowserView {
                             this.playback
                                 .update(cx, |playback, cx| playback.enqueue_last(track, cx));
                             this.notify_info(format!("已加入待播队列：“{title}”"), cx);
+                        }
+                        TrackTableEvent::StartStation(track) => {
+                            let title = track.title.clone();
+                            this.playback.update(cx, |playback, cx| {
+                                playback.start_station_from_track(track, cx)
+                            });
+                            this.notify_info(format!("已根据“{title}”创建电台"), cx);
                         }
                         TrackTableEvent::AddToLibrary(track) => {
                             this.add_track_to_library(track, cx)
@@ -334,6 +364,10 @@ impl BrowserView {
             search_card_grid,
             artist_album_grid,
             search_input,
+            playlist_filter_input,
+            search_hints_generation: 0,
+            search_hints: Vec::new(),
+            search_hints_open: false,
             library_cache: LibraryCache::default(),
             page_resource_cache: PageResourceCache::default(),
             liked_tracks: HashMap::new(),
@@ -356,6 +390,8 @@ impl BrowserView {
 
     pub(super) fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_input
+            .update(cx, |input, cx| input.attach_window(window, cx));
+        self.playlist_filter_input
             .update(cx, |input, cx| input.attach_window(window, cx));
         if let MainContent::Settings(page) = &self.main_content {
             page.update(cx, |page, cx| page.attach_window(window, cx));
@@ -387,6 +423,23 @@ impl BrowserView {
                     NavigationAction::Downloads => this.show_downloads(window, cx),
                     NavigationAction::Settings => this.show_settings(window, cx),
                     NavigationAction::SubmitSearch => this.submit_search(window, cx),
+                    NavigationAction::SearchInputChanged(term) => {
+                        this.request_search_hints(term.clone(), cx)
+                    }
+                    NavigationAction::SelectSearchHint(hint) => {
+                        let scope = if this.main_content == MainContent::Search {
+                            this.search.scope
+                        } else {
+                            navigation::SearchScope::Catalog
+                        };
+                        this.submit_search_with_scope(hint.clone(), scope, window, cx);
+                    }
+                    NavigationAction::CloseSearchHints => {
+                        if this.search_hints_open {
+                            this.search_hints_open = false;
+                            cx.notify();
+                        }
+                    }
                     NavigationAction::ToggleAccount => cx.emit(BrowserEvent::ToggleAccountMenu),
                     NavigationAction::Logout => cx.emit(BrowserEvent::Logout),
                 },
@@ -411,6 +464,44 @@ impl BrowserView {
         self.downloads.cancel_all();
         self.album_resolve_generation = self.album_resolve_generation.wrapping_add(1);
         self.resolved_track_albums.clear();
+    }
+
+    fn request_search_hints(&mut self, term: String, cx: &mut Context<Self>) {
+        self.search_hints_generation = self.search_hints_generation.wrapping_add(1);
+        let trimmed = term.trim().to_owned();
+        if trimmed.is_empty() {
+            self.search_hints.clear();
+            self.search_hints_open = false;
+            cx.notify();
+            return;
+        }
+        let (Some(credential), Some(client)) = (
+            self.account.read(cx).credential.clone(),
+            self.protocol_client.clone(),
+        ) else {
+            return;
+        };
+        let generation = self.search_hints_generation;
+        let task = crate::runtime::RUNTIME.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            client.search_hints(&credential, &trimmed).await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.search_hints_generation != generation {
+                    return;
+                }
+                if let Ok(hints) = result {
+                    this.search_hints_open = !hints.is_empty();
+                    this.search_hints = hints;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_track_album(
@@ -542,6 +633,8 @@ pub(super) fn browsing_area(
         can_navigate_back: !view.navigation_history.back.is_empty(),
         can_navigate_forward: !view.navigation_history.forward.is_empty(),
         account_menu_open: view.account_menu_open,
+        search_hints: view.search_hints.clone(),
+        search_hints_open: view.search_hints_open,
     };
     navigation.update(cx, |navigation, cx| {
         if navigation.input != input {
@@ -621,6 +714,13 @@ impl Render for BrowserView {
         let compact = window.viewport_size().width < px(1120.);
         let narrow = window.viewport_size().width < px(900.);
         let scale_factor = window.scale_factor();
+        if std::mem::take(&mut self.playlist.clear_filter_pending)
+            && !self.playlist_filter_input.read(cx).value().is_empty()
+        {
+            self.playlist_filter_input.update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+            });
+        }
         let track_table = match self.main_content {
             MainContent::Playlist => Some(&self.track_table),
             MainContent::Search => Some(&self.search_track_table),

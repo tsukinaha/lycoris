@@ -50,6 +50,22 @@ impl PlaylistScrollPosition {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum SearchScope {
+    #[default]
+    Catalog,
+    Library,
+}
+
+impl SearchScope {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Catalog => "Apple Music 目录",
+            Self::Library => "我的资料库",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SearchCategory {
     Songs,
@@ -239,6 +255,7 @@ impl SearchResource {
 
 #[derive(Default)]
 pub(super) struct ArtistResource {
+    pub(super) description: String,
     pub(super) songs: Option<SharedSearchPage<Track>>,
     pub(super) track_count: u64,
     pub(super) songs_loading: bool,
@@ -254,6 +271,9 @@ impl ArtistResource {
         self.songs_loading = false;
         match result {
             Ok(page) => {
+                if !page.playlist.description.trim().is_empty() {
+                    self.description = page.playlist.description;
+                }
                 self.track_count = page.total;
                 let page = SearchPage {
                     items: page.tracks,
@@ -379,14 +399,19 @@ pub(super) type SharedPlaylistResource = Arc<Mutex<PlaylistResource>>;
 #[derive(Default)]
 pub(super) struct PageResourceCache {
     // 强引用来自当前页、历史记录和未结束的请求；索引本身不延长页面资源的寿命。
-    searches: HashMap<(u64, String), Weak<Mutex<SearchResource>>>,
+    searches: HashMap<(u64, SearchScope, String), Weak<Mutex<SearchResource>>>,
     artists: HashMap<(u64, String), Weak<Mutex<ArtistResource>>>,
     playlists: HashMap<(u64, UserPlaylistId), Weak<Mutex<PlaylistResource>>>,
 }
 
 impl PageResourceCache {
-    pub(super) fn search(&mut self, account_id: u64, query: &str) -> SharedSearchResource {
-        let key = (account_id, query.to_owned());
+    pub(super) fn search(
+        &mut self,
+        account_id: u64,
+        scope: SearchScope,
+        query: &str,
+    ) -> SharedSearchResource {
+        let key = (account_id, scope, query.to_owned());
         if let Some(resource) = self.searches.get(&key).and_then(Weak::upgrade) {
             return resource;
         }
@@ -475,6 +500,7 @@ pub(super) enum NavigationPage {
     },
     Search {
         query: String,
+        scope: SearchScope,
         category: SearchCategory,
         visible_counts: SearchVisibleCounts,
         scroll_offsets: [Pixels; 4],
@@ -504,7 +530,14 @@ impl NavigationPage {
             | (Self::Charts { .. }, Self::Charts { .. })
             | (Self::Downloads { .. }, Self::Downloads { .. })
             | (Self::Settings { .. }, Self::Settings { .. }) => true,
-            (Self::Search { query, .. }, Self::Search { query: other, .. }) => query == other,
+            (
+                Self::Search { query, scope, .. },
+                Self::Search {
+                    query: other,
+                    scope: other_scope,
+                    ..
+                },
+            ) => query == other && scope == other_scope,
             (Self::Artist { artist, .. }, Self::Artist { artist: other, .. })
             | (Self::ArtistAlbums { artist, .. }, Self::ArtistAlbums { artist: other, .. }) => {
                 artist.mid == other.mid
@@ -669,6 +702,7 @@ impl BrowserView {
             }
             MainContent::Search => Some(NavigationPage::Search {
                 query: self.search.query.clone(),
+                scope: self.search.scope,
                 category: self.search.category,
                 visible_counts: self.search.visible_counts,
                 scroll_offsets: self.current_search_scroll_offsets(cx),
@@ -802,12 +836,14 @@ impl BrowserView {
             }
             NavigationPage::Search {
                 query,
+                scope,
                 category,
                 visible_counts,
                 scroll_offsets,
                 resource,
             } => {
                 self.main_content = MainContent::Search;
+                self.search.scope = scope;
                 self.search.category = category;
                 self.search.visible_counts = visible_counts;
                 self.search.scroll_offsets = scroll_offsets;
@@ -822,12 +858,15 @@ impl BrowserView {
                 });
                 self.search.query = query.clone();
                 let resource = resource.unwrap_or_else(|| {
-                    self.page_resource_cache
-                        .search(self.account.read(cx).id().unwrap_or(0), &query)
+                    self.page_resource_cache.search(
+                        self.account.read(cx).id().unwrap_or(0),
+                        scope,
+                        &query,
+                    )
                 });
                 self.search.resource = Some(resource.clone());
                 self.search.pending_results_sync = true;
-                self.start_search(resource, query, cx);
+                self.start_search(resource, query, scope, cx);
             }
             NavigationPage::Artist {
                 artist,
@@ -957,12 +996,40 @@ impl BrowserView {
         if query.is_empty() {
             return;
         }
+        let scope = if self.main_content == MainContent::Search {
+            self.search.scope
+        } else {
+            SearchScope::Catalog
+        };
+        self.submit_search_with_scope(query, scope, window, cx);
+    }
+
+    pub(super) fn submit_search_with_scope(
+        &mut self,
+        query: String,
+        scope: SearchScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        self.search_hints.clear();
+        self.search_hints_open = false;
         window.blur(cx);
-        let resource = self
-            .page_resource_cache
-            .search(self.account.read(cx).id().unwrap_or(0), &query);
+        self.preferences.update(cx, |preferences, _| {
+            preferences.settings.record_recent_search(&query);
+            preferences.save();
+        });
+        let resource = self.page_resource_cache.search(
+            self.account.read(cx).id().unwrap_or(0),
+            scope,
+            &query,
+        );
         let target = NavigationPage::Search {
             query,
+            scope,
             category: SearchCategory::Songs,
             visible_counts: SearchVisibleCounts::default(),
             scroll_offsets: [px(0.); 4],

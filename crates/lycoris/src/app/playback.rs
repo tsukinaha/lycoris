@@ -1291,6 +1291,12 @@ impl Playback {
         if can_extend {
             self.state.waiting_for_recommendation = true;
             self.maybe_load_queue_recommendations(true, cx);
+        } else if automatic
+            && self.state.repeat_mode == RepeatMode::Off
+            && self.preferences.read(cx).settings.autoplay
+            && let Some(seed_track) = self.state.track().cloned()
+        {
+            self.trigger_autoplay(seed_track, cx);
         } else {
             self.state.position = self.state.duration().unwrap_or_default();
         }
@@ -1300,6 +1306,134 @@ impl Playback {
         #[cfg(target_os = "linux")]
         self.sync_inhibit();
         cx.notify();
+    }
+
+    pub(super) fn start_station_from_track(&mut self, seed: Track, cx: &mut Context<Self>) {
+        let Some(credential) = self.account.read(cx).credential.clone() else {
+            self.notify_error("请先登录 Apple Music", cx);
+            return;
+        };
+        let Some(client) = self.protocol_client.clone() else {
+            self.notify_error("Apple Music 客户端不可用", cx);
+            return;
+        };
+        let mut queue = PlaybackQueue {
+            playlist_id: UserPlaylistId::Recommendation {
+                kind: lycoris_api::RecommendationKind::Guess,
+            },
+            tracks: vec![Arc::new(seed.clone())],
+            modified: false,
+            continuation: Some(PersistedQueueContinuation::Guess),
+            shuffle_order: None,
+        };
+        queue.set_shuffle(self.state.shuffle, Some(0));
+        self.state.pending_restore = None;
+        let generation = self.state.replace_queue(queue);
+        self.state.recommendation_loading = true;
+        self.start_playback(0, Duration::ZERO, None, true, cx);
+
+        let task = RUNTIME.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                client.seed_station_tracks(&credential, &seed),
+            )
+            .await
+            .context("创建电台超时")
+            .and_then(|res| res)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.state.queue_generation != generation {
+                    return;
+                }
+                this.state.recommendation_loading = false;
+                match result {
+                    Ok(tracks) if !tracks.is_empty() => {
+                        let current = this.state.current_track;
+                        if let Some(queue) = &mut this.state.queue
+                            && queue
+                                .append_tracks(tracks.into_iter().map(Arc::new), current)
+                                .is_some()
+                        {
+                            this.state.queue_version = this.state.queue_version.wrapping_add(1);
+                            let quality = this.preferences.read(cx).settings.playback_quality;
+                            this.state.reconcile_preload(quality, Instant::now());
+                            this.persist_current_playback(cx);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        this.notify_error(format!("加载电台曲目失败：{error:#}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_autoplay(&mut self, seed: Track, cx: &mut Context<Self>) {
+        if self.state.recommendation_loading {
+            return;
+        }
+        let (Some(credential), Some(client)) = (
+            self.account.read(cx).credential.clone(),
+            self.protocol_client.clone(),
+        ) else {
+            self.state.position = self.state.duration().unwrap_or_default();
+            return;
+        };
+        let generation = self.state.queue_generation;
+        self.state.recommendation_loading = true;
+        self.state.waiting_for_recommendation = true;
+
+        let task = RUNTIME.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                client.seed_station_tracks(&credential, &seed),
+            )
+            .await
+            .context("自动续播请求超时")
+            .and_then(|res| res)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.state.queue_generation != generation {
+                    return;
+                }
+                this.state.recommendation_loading = false;
+                let waiting = std::mem::take(&mut this.state.waiting_for_recommendation);
+                if let Ok(tracks) = result
+                    && !tracks.is_empty()
+                {
+                    let current = this.state.current_track;
+                    let first_added = this.state.queue.as_mut().and_then(|queue| {
+                        queue.append_tracks(tracks.into_iter().map(Arc::new), current)
+                    });
+                    if let Some(next_index) = first_added {
+                        this.state.queue_version = this.state.queue_version.wrapping_add(1);
+                        if waiting {
+                            this.start_playback(next_index, Duration::ZERO, None, true, cx);
+                        } else {
+                            this.persist_current_playback(cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
+                if waiting {
+                    this.state.position = this.state.duration().unwrap_or_default();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {

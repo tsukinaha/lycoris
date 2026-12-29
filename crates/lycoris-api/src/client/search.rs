@@ -49,6 +49,77 @@ impl ProtocolClient {
         .context("Apple Music 搜索任务异常退出")?
     }
 
+    /// 实时搜索联想词（`/v1/catalog/{sf}/search/hints`）。
+    pub async fn search_hints(
+        &self,
+        credential: &CredentialSession,
+        term: &str,
+    ) -> Result<Vec<String>> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let term = term.trim().to_owned();
+        tokio::task::spawn_blocking(move || {
+            if term.is_empty() {
+                return Ok(Vec::new());
+            }
+            let sf = client.storefront_blocking(&credential)?;
+            let encoded = url_encode_query(&term);
+            let json = client.catalog_get_json_blocking(
+                &credential,
+                &format!("/v1/catalog/{sf}/search/hints?term={encoded}&limit=8"),
+            )?;
+            let terms = json
+                .get("results")
+                .and_then(|r| r.get("terms"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(terms)
+        })
+        .await
+        .context("获取 Apple Music 搜索联想任务异常退出")?
+    }
+
+    /// 在用户的个人音乐资料库中搜索（`/v1/me/library/search`）。
+    pub async fn search_library(
+        &self,
+        credential: &CredentialSession,
+        query: &str,
+        limit: u64,
+    ) -> Result<SearchResults> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let query = query.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let limit = limit.clamp(1, 25);
+            let term = url_encode_query(query.trim());
+            let json = client.catalog_get_json_blocking(
+                &credential,
+                &format!(
+                    "/v1/me/library/search?term={term}&types=library-songs,library-artists,library-albums,library-playlists&limit={limit}"
+                ),
+            )?;
+            let results = json.get("results").unwrap_or(&Value::Null);
+            Ok(SearchResults {
+                songs: parse_search_page(results.get("library-songs"), 0, parse_track_item),
+                artists: parse_search_page(results.get("library-artists"), 0, parse_search_artist),
+                albums: parse_search_page(results.get("library-albums"), 0, parse_search_album),
+                playlists: parse_search_page(results.get("library-playlists"), 0, |item| {
+                    parse_catalog_playlist(item, false)
+                }),
+            })
+        })
+        .await
+        .context("Apple Music 资料库搜索任务异常退出")?
+    }
+
     pub async fn search_songs(
         &self,
         credential: &CredentialSession,

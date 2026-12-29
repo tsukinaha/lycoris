@@ -557,8 +557,18 @@ impl ProtocolClient {
         let credential = credential.clone();
         tokio::task::spawn_blocking(move || {
             let offset = page.saturating_sub(1) * 20;
+            let sf = client.storefront_blocking(&credential)?;
             let mut tracks = Vec::new();
-            if page == 1
+
+            // 1. 优先对接 Apple Music 真实个人电台（/v1/me/stations?filter[identity]=personal）。
+            if let Some(station_tracks) =
+                fetch_identity_station_tracks(&client, &credential, &sf, "personal", 25)
+            {
+                tracks = station_tracks;
+            }
+
+            if tracks.is_empty()
+                && page == 1
                 && let Ok(json) = client.catalog_get_json_blocking(
                     &credential,
                     "/v1/me/recent/played/tracks?limit=30",
@@ -568,7 +578,6 @@ impl ProtocolClient {
                 tracks.extend(data.iter().filter_map(parse_track_item));
             }
             if tracks.is_empty() {
-                let sf = client.storefront_blocking(&credential)?;
                 let json = client.catalog_get_json_blocking(
                     &credential,
                     &format!("/v1/catalog/{sf}/charts?types=songs&limit=25&offset={offset}"),
@@ -584,7 +593,7 @@ impl ProtocolClient {
                     tracks.extend(songs.iter().filter_map(parse_track_item));
                 }
             }
-            let has_more = !tracks.is_empty() && page < 5;
+            let has_more = !tracks.is_empty() && page < 10;
             Ok(RadarTrackPage {
                 tracks,
                 has_more,
@@ -605,6 +614,14 @@ impl ProtocolClient {
         tokio::task::spawn_blocking(move || {
             let limit = count.clamp(5, 30);
             let sf = client.storefront_blocking(&credential)?;
+
+            // 1. 优先对接 Apple Music 真实探索电台（Discovery Station）。
+            if let Some(station_tracks) =
+                fetch_identity_station_tracks(&client, &credential, &sf, "discovery", limit)
+            {
+                return Ok(station_tracks);
+            }
+
             let json = client.catalog_get_json_blocking(
                 &credential,
                 &format!("/v1/catalog/{sf}/charts?types=songs&limit={limit}"),
@@ -631,6 +648,61 @@ impl ProtocolClient {
         })
         .await
         .context("加载 Apple Music 猜你喜欢曲目任务异常退出")?
+    }
+
+    /// 以单曲为种子拉取 Apple Music 相似推荐电台曲目（用于“创建单曲电台”与 Autoplay 自动续播）。
+    pub async fn seed_station_tracks(
+        &self,
+        credential: &CredentialSession,
+        seed_track: &Track,
+    ) -> Result<Vec<Track>> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let seed_track = seed_track.clone();
+        tokio::task::spawn_blocking(move || {
+            let sf = client.storefront_blocking(&credential)?;
+            if !seed_track.mid.trim().is_empty() && !seed_track.mid.starts_with("i.")
+                && let Ok(station_json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/songs/{}/station", seed_track.mid),
+                )
+                && let Some(station_id) = station_json
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("id"))
+                    .and_then(Value::as_str)
+                && let Some(tracks) =
+                    fetch_station_next_tracks(&client, &credential, &sf, station_id, 20)
+            {
+                let filtered: Vec<Track> = tracks
+                    .into_iter()
+                    .filter(|t| t.mid != seed_track.mid)
+                    .collect();
+                if !filtered.is_empty() {
+                    return Ok(filtered);
+                }
+            }
+
+            // 回退：按艺人搜索热门曲目
+            let artist_term = seed_track.artists.trim();
+            if !artist_term.is_empty()
+                && let Ok(page) = client.search_songs_blocking(&credential, artist_term, 0, 15)
+            {
+                let filtered: Vec<Track> = page
+                    .items
+                    .into_iter()
+                    .filter(|t| t.mid != seed_track.mid)
+                    .collect();
+                if !filtered.is_empty() {
+                    return Ok(filtered);
+                }
+            }
+
+            Ok(Vec::new())
+        })
+        .await
+        .context("拉取 Apple Music 种子电台曲目任务异常退出")?
     }
 
     pub async fn playlist_page(
@@ -812,6 +884,42 @@ impl ProtocolClient {
                                 if let Some(tc) = attrs.get("trackCount").and_then(Value::as_u64) {
                                     resolved_playlist.track_count = tc;
                                 }
+                                let mut meta_parts = Vec::new();
+                                if let Some(date) = attrs
+                                    .get("releaseDate")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    meta_parts.push(date.to_owned());
+                                }
+                                if let Some(copyright) = attrs
+                                    .get("copyright")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    meta_parts.push(copyright.to_owned());
+                                }
+                                let editorial = attrs
+                                    .get("editorialNotes")
+                                    .and_then(|e| {
+                                        e.get("short").or_else(|| e.get("standard"))
+                                    })
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                if let Some(note) = editorial {
+                                    resolved_playlist.description = if meta_parts.is_empty() {
+                                        note.to_owned()
+                                    } else {
+                                        format!("{}\n{}", meta_parts.join(" · "), note)
+                                    };
+                                } else if !meta_parts.is_empty()
+                                    && resolved_playlist.description.is_empty()
+                                {
+                                    resolved_playlist.description = meta_parts.join(" · ");
+                                }
                             }
                             if let Some(rels) = entry.get("relationships") {
                                 catalog_album_id = rels
@@ -961,6 +1069,18 @@ impl ProtocolClient {
                         }
                         if let Some(cover) = extract_artwork_url(attrs, 600) {
                             resolved_playlist.cover_url = Some(cover);
+                        }
+                        if let Some(note) = attrs
+                            .get("editorialNotes")
+                            .and_then(|n| {
+                                n.get("short")
+                                    .or_else(|| n.get("standard"))
+                                    .and_then(Value::as_str)
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            resolved_playlist.description = note.to_owned();
                         }
                     }
                     let json = client.catalog_get_json_blocking(
@@ -1416,6 +1536,50 @@ impl ProtocolClient {
         .await
         .context("解析 Apple Music 单曲所属专辑任务异常退出")?
     }
+}
+
+fn fetch_station_next_tracks(
+    client: &ProtocolClient,
+    credential: &CredentialSession,
+    sf: &str,
+    station_id: &str,
+    limit: u64,
+) -> Option<Vec<Track>> {
+    let path = format!("/v1/catalog/{sf}/stations/{station_id}/next-tracks?limit={limit}");
+    let json = client
+        .catalog_post_blocking(credential, &path, None)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .or_else(|| client.catalog_get_json_blocking(credential, &path).ok())?;
+    let tracks: Vec<Track> = json
+        .get("data")?
+        .as_array()?
+        .iter()
+        .filter_map(parse_track_item)
+        .collect();
+    (!tracks.is_empty()).then_some(tracks)
+}
+
+fn fetch_identity_station_tracks(
+    client: &ProtocolClient,
+    credential: &CredentialSession,
+    sf: &str,
+    identity: &str,
+    limit: u64,
+) -> Option<Vec<Track>> {
+    let stations = client
+        .catalog_get_json_blocking(
+            credential,
+            &format!("/v1/me/stations?filter[identity]={identity}"),
+        )
+        .ok()?;
+    let station_id = stations
+        .get("data")?
+        .as_array()?
+        .first()?
+        .get("id")?
+        .as_str()?;
+    fetch_station_next_tracks(client, credential, sf, station_id, limit)
 }
 
 fn upgrade_cover_url_hires(url: &str) -> String {

@@ -9,6 +9,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::Input,
     spinner::Spinner,
     table::DataTable,
     tooltip::Tooltip,
@@ -91,6 +92,7 @@ pub(super) struct PlaylistPageState {
     pub(super) resource: Option<SharedPlaylistResource>,
     pub(super) pending_scroll_position: Option<PlaylistScrollPosition>,
     pub(super) force_refresh: bool,
+    pub(super) clear_filter_pending: bool,
 }
 
 impl BrowserView {
@@ -662,6 +664,7 @@ impl BrowserView {
         self.playlist.force_refresh = force_refresh;
         self.playlist.selected_index = selected_index;
         self.playlist.pending_scroll_position = Some(scroll_position);
+        self.playlist.clear_filter_pending = true;
         if let Some(index) = selected_index {
             self.playlist_list.update(cx, |list, cx| {
                 list.delegate_mut().set_selected(index);
@@ -1390,6 +1393,36 @@ impl BrowserView {
             })
         });
         let disc_count = self.track_table.read(cx).delegate().disc_count();
+        let is_album = matches!(playlist.id, UserPlaylistId::Album { .. });
+        let audio_badges: Vec<&'static str> = if is_album {
+            let tracks = self.track_table.read(cx).delegate().tracks();
+            let mut has_hires = false;
+            let mut has_lossless = false;
+            let mut has_atmos = false;
+            for track in tracks {
+                for trait_name in &track.audio_traits {
+                    match trait_name.as_str() {
+                        "hi-res-lossless" => has_hires = true,
+                        "lossless" => has_lossless = true,
+                        "atmos" | "spatial" => has_atmos = true,
+                        _ => {}
+                    }
+                }
+            }
+            let mut badges = Vec::new();
+            if has_hires {
+                badges.push("Hi-Res 无损");
+            } else if has_lossless {
+                badges.push("无损");
+            }
+            if has_atmos {
+                badges.push("杜比全景声");
+            }
+            badges
+        } else {
+            Vec::new()
+        };
+        let description = playlist.description.trim().to_owned();
         let track_summary = if disc_count > 1 {
             format!(
                 "{}{} 首歌曲 · {} 张光盘",
@@ -1423,22 +1456,36 @@ impl BrowserView {
                             .flex_1()
                             .gap_2()
                             .child(
-                                h_flex().child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(999.))
-                                        .bg(theme.muted)
-                                        .text_size(TEXT_XS * scale.small)
-                                        .font_medium()
-                                        .text_color(theme.muted_foreground)
-                                        .child(match &playlist.id {
-                                            UserPlaylistId::Artist { .. } => "艺人",
-                                            UserPlaylistId::Album { .. } => "专辑",
-                                            UserPlaylistId::Chart { .. } => "排行榜",
-                                            _ => "歌单",
-                                        }),
-                                ),
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(999.))
+                                            .bg(theme.muted)
+                                            .text_size(TEXT_XS * scale.small)
+                                            .font_medium()
+                                            .text_color(theme.muted_foreground)
+                                            .child(match &playlist.id {
+                                                UserPlaylistId::Artist { .. } => "艺人",
+                                                UserPlaylistId::Album { .. } => "专辑",
+                                                UserPlaylistId::Chart { .. } => "排行榜",
+                                                _ => "歌单",
+                                            }),
+                                    )
+                                    .children(audio_badges.into_iter().map(|badge| {
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(999.))
+                                            .bg(theme.primary.opacity(0.14))
+                                            .text_size(TEXT_XS * scale.small)
+                                            .font_medium()
+                                            .text_color(theme.primary)
+                                            .child(badge)
+                                    })),
                             )
                             .child(
                                 div()
@@ -1483,43 +1530,76 @@ impl BrowserView {
                                             .child(track_summary),
                                     ),
                             )
+                            .when(!description.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(640.))
+                                        .line_clamp(2)
+                                        .text_size(TEXT_XS * scale.small)
+                                        .text_color(theme.muted_foreground)
+                                        .child(description),
+                                )
+                            })
                             .child(
                                 h_flex()
+                                    .w_full()
                                     .pt_2()
                                     .gap_3()
+                                    .items_center()
+                                    .justify_between()
                                     .child(
-                                        Button::new("play-all")
-                                            .primary()
-                                            .rounded(px(999.))
-                                            .h(px(44.))
-                                            .min_w(px(44.))
-                                            .px_4()
+                                        h_flex()
+                                            .gap_3()
+                                            .items_center()
                                             .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .text_size(TEXT_SM * scale.body)
-                                                    .text_color(theme.primary_foreground)
-                                                    .child(media_icon(
-                                                        MediaIcon::Play,
-                                                        self.preferences
-                                                            .read(cx)
-                                                            .color_theme
-                                                            .palette()
-                                                            .primary_foreground,
-                                                        px(17.),
-                                                    ))
-                                                    .child("播放全部"),
+                                                Button::new("play-all")
+                                                    .primary()
+                                                    .rounded(px(999.))
+                                                    .h(px(44.))
+                                                    .min_w(px(44.))
+                                                    .px_4()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .text_size(TEXT_SM * scale.body)
+                                                            .text_color(theme.primary_foreground)
+                                                            .child(media_icon(
+                                                                MediaIcon::Play,
+                                                                self.preferences
+                                                                    .read(cx)
+                                                                    .color_theme
+                                                                    .palette()
+                                                                    .primary_foreground,
+                                                                px(17.),
+                                                            ))
+                                                            .child("播放全部"),
+                                                    )
+                                                    .when(!has_tracks, |button| {
+                                                        button.bg(theme.button_primary)
+                                                    })
+                                                    .disabled(!has_tracks)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.select_track(None, cx)
+                                                    })),
                                             )
-                                            .when(!has_tracks, |button| {
-                                                button.bg(theme.button_primary)
-                                            })
-                                            .disabled(!has_tracks)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.select_track(None, cx)
-                                            })),
+                                            .child(download_button)
+                                            .children(favorite_button),
                                     )
-                                    .child(download_button)
-                                    .children(favorite_button),
+                                    .when(has_tracks && !narrow, |this| {
+                                        this.child(
+                                            Input::new(&self.playlist_filter_input)
+                                                .w(px(196.))
+                                                .h(px(36.))
+                                                .rounded(px(999.))
+                                                .text_size(TEXT_SM * scale.small)
+                                                .prefix(media_icon_hsla(
+                                                    MediaIcon::Search,
+                                                    theme.muted_foreground,
+                                                    px(15.),
+                                                )),
+                                        )
+                                    }),
                             ),
                     ),
             )

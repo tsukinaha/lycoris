@@ -934,9 +934,19 @@ fn playlist_at_scroll_position(
 #[test]
 fn test_page_resource_lifetime() {
     let mut cache = PageResourceCache::default();
-    let search = cache.search(7, "same query");
-    assert!(Arc::ptr_eq(&search, &cache.search(7, "same query")));
-    assert!(!Arc::ptr_eq(&search, &cache.search(8, "same query")));
+    let search = cache.search(7, super::navigation::SearchScope::Catalog, "same query");
+    assert!(Arc::ptr_eq(
+        &search,
+        &cache.search(7, super::navigation::SearchScope::Catalog, "same query")
+    ));
+    assert!(!Arc::ptr_eq(
+        &search,
+        &cache.search(7, super::navigation::SearchScope::Library, "same query")
+    ));
+    assert!(!Arc::ptr_eq(
+        &search,
+        &cache.search(8, super::navigation::SearchScope::Catalog, "same query")
+    ));
     let artist = cache.artist(7, "artist");
     assert!(Arc::ptr_eq(&artist, &cache.artist(7, "artist")));
     assert!(!Arc::ptr_eq(&artist, &cache.artist(8, "artist")));
@@ -1067,6 +1077,7 @@ fn evicting_history_releases_its_shared_page_resource() {
     let weak = Arc::downgrade(&resource);
     let mut current = NavigationPage::Search {
         query: "resource lifetime".to_owned(),
+        scope: super::navigation::SearchScope::Catalog,
         category: SearchCategory::Songs,
         visible_counts: SearchVisibleCounts::default(),
         scroll_offsets: [px(0.); 4],
@@ -1190,6 +1201,7 @@ fn search_history_keeps_the_active_category_without_splitting_one_query() {
     };
     let songs = NavigationPage::Search {
         query: "周杰伦".to_owned(),
+        scope: super::navigation::SearchScope::Catalog,
         category: SearchCategory::Songs,
         visible_counts: SearchVisibleCounts::default(),
         scroll_offsets: [px(0.); 4],
@@ -1197,6 +1209,7 @@ fn search_history_keeps_the_active_category_without_splitting_one_query() {
     };
     let albums = NavigationPage::Search {
         query: "周杰伦".to_owned(),
+        scope: super::navigation::SearchScope::Catalog,
         category: SearchCategory::Albums,
         visible_counts,
         scroll_offsets: [px(-120.), px(-360.), px(-720.), px(-180.)],
@@ -1226,6 +1239,7 @@ fn search_history_keeps_the_active_category_without_splitting_one_query() {
 fn search_history_keeps_scroll_offsets_between_queries() {
     let previous = NavigationPage::Search {
         query: "milet".to_owned(),
+        scope: super::navigation::SearchScope::Catalog,
         category: SearchCategory::Playlists,
         visible_counts: SearchVisibleCounts::default(),
         scroll_offsets: [px(-128.), px(-480.), px(-256.), px(-64.)],
@@ -1233,6 +1247,7 @@ fn search_history_keeps_scroll_offsets_between_queries() {
     };
     let next = NavigationPage::Search {
         query: "许嵩".to_owned(),
+        scope: super::navigation::SearchScope::Catalog,
         category: SearchCategory::Songs,
         visible_counts: SearchVisibleCounts::default(),
         scroll_offsets: [px(0.); 4],

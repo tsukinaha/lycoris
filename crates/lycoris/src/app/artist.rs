@@ -292,11 +292,11 @@ impl BrowserView {
                 scale_factor,
                 cx,
             ));
-        let (track_count, has_tracks) =
+        let (track_count, has_tracks, artist_bio) =
             self.artist
                 .resource
                 .as_ref()
-                .map_or((0, false), |resource| {
+                .map_or((0, false, String::new()), |resource| {
                     let state = lock_resource(resource);
                     (
                         state.track_count,
@@ -304,6 +304,7 @@ impl BrowserView {
                             .songs
                             .as_ref()
                             .is_some_and(|songs| !songs.items.is_empty()),
+                        state.description.clone(),
                     )
                 });
 
@@ -359,6 +360,17 @@ impl BrowserView {
                                         format!("{track_count} 首歌曲")
                                     }),
                             )
+                            .when(!artist_bio.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(640.))
+                                        .line_clamp(2)
+                                        .text_size(TEXT_XS * scale.small)
+                                        .text_color(theme.muted_foreground)
+                                        .child(artist_bio),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .pt_2()

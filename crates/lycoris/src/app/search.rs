@@ -20,17 +20,19 @@ use lycoris_audio::AudioPlayer;
 
 use super::browser::BrowserView;
 use super::navigation::{
-    SearchCategory, SearchMoreResults, SearchVisibleCounts, SharedSearchResource, lock_resource,
+    SearchCategory, SearchMoreResults, SearchScope, SearchVisibleCounts, SharedSearchResource,
+    lock_resource,
 };
 use super::queue::PlaybackQueue;
 use super::{SEARCH_PAGE_SIZE, page_horizontal_padding};
-use crate::design::{ButtonLabel as _, TEXT_SM, text_scale};
+use crate::design::{ButtonLabel as _, TEXT_SM, TEXT_XS, text_scale};
 use crate::icons::media_icon_hsla;
 use crate::library::SearchCard;
 use crate::runtime::RUNTIME;
 
 pub(super) struct SearchPageState {
     pub(super) query: String,
+    pub(super) scope: SearchScope,
     pub(super) resource: Option<SharedSearchResource>,
     pub(super) visible_counts: SearchVisibleCounts,
     pub(super) category: SearchCategory,
@@ -57,6 +59,7 @@ impl Default for SearchPageState {
     fn default() -> Self {
         Self {
             query: String::new(),
+            scope: SearchScope::Catalog,
             resource: None,
             visible_counts: SearchVisibleCounts::default(),
             category: SearchCategory::Songs,
@@ -141,6 +144,7 @@ impl BrowserView {
         &mut self,
         resource: SharedSearchResource,
         query: String,
+        scope: SearchScope,
         cx: &mut Context<Self>,
     ) {
         let Some(credential) = self.account.read(cx).credential.clone() else {
@@ -165,13 +169,24 @@ impl BrowserView {
         cx.notify();
 
         let task = RUNTIME.spawn(async move {
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                client.search(&credential, &query, SEARCH_PAGE_SIZE as u64),
-            )
-            .await
-            .context("Apple Music搜索等待超过 30 秒")
-            .and_then(|result| result)
+            let fut = async {
+                match scope {
+                    SearchScope::Catalog => {
+                        client
+                            .search(&credential, &query, SEARCH_PAGE_SIZE as u64)
+                            .await
+                    }
+                    SearchScope::Library => {
+                        client
+                            .search_library(&credential, &query, SEARCH_PAGE_SIZE as u64)
+                            .await
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), fut)
+                .await
+                .context("Apple Music搜索等待超过 30 秒")
+                .and_then(|result| result)
         });
 
         cx.spawn(async move |this, cx| {
@@ -196,6 +211,9 @@ impl BrowserView {
     }
 
     pub(super) fn load_more_search(&mut self, cx: &mut Context<Self>) {
+        if self.search.scope == SearchScope::Library {
+            return;
+        }
         let Some(resource) = self.search.resource.clone() else {
             return;
         };
@@ -539,7 +557,12 @@ impl BrowserView {
                                         let Some(resource) = this.search.resource.clone() else {
                                             return;
                                         };
-                                        this.start_search(resource, this.search.query.clone(), cx)
+                                        this.start_search(
+                                            resource,
+                                            this.search.query.clone(),
+                                            this.search.scope,
+                                            cx,
+                                        )
                                     })),
                             ),
                     )
@@ -587,6 +610,72 @@ impl BrowserView {
                 .into_any_element()
         };
 
+        let active_scope = self.search.scope;
+        let current_query = self.search.query.clone();
+        let scope_tabs = [SearchScope::Catalog, SearchScope::Library]
+            .into_iter()
+            .map(|scope| {
+                let selected = active_scope == scope;
+                let query = current_query.clone();
+                Button::new(format!("search-scope-{scope:?}"))
+                    .ghost()
+                    .h(px(30.))
+                    .px_3()
+                    .rounded(px(999.))
+                    .selected(selected)
+                    .sized_label(scope.label(), TEXT_XS * scale.small)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.search.scope != scope {
+                            this.submit_search_with_scope(query.clone(), scope, window, cx);
+                        }
+                    }))
+            })
+            .collect::<Vec<_>>();
+        let recent_searches = self.preferences.read(cx).settings.recent_searches.clone();
+        let recent_row = (!recent_searches.is_empty()).then(|| {
+            let chips = recent_searches.into_iter().enumerate().map(|(ix, term)| {
+                let term_for_click = term.clone();
+                let scope = active_scope;
+                Button::new(("recent-search-chip", ix))
+                    .ghost()
+                    .h(px(26.))
+                    .px_2p5()
+                    .rounded(px(999.))
+                    .bg(theme.muted.opacity(0.65))
+                    .sized_label(term, TEXT_XS * scale.small)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.submit_search_with_scope(term_for_click.clone(), scope, window, cx);
+                    }))
+            });
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .pt_2()
+                .child(
+                    div()
+                        .text_size(TEXT_XS * scale.small)
+                        .text_color(theme.muted_foreground)
+                        .child("最近搜索"),
+                )
+                .children(chips)
+                .child(
+                    Button::new("clear-recent-searches")
+                        .ghost()
+                        .h(px(24.))
+                        .px_2()
+                        .sized_label("清空", TEXT_XS * scale.small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preferences.update(cx, |preferences, _| {
+                                preferences.settings.recent_searches.clear();
+                                preferences.save();
+                            });
+                            cx.notify();
+                        })),
+                )
+        });
+
         v_flex()
             .flex_1()
             .min_h_0()
@@ -600,7 +689,23 @@ impl BrowserView {
                     .pt_2()
                     .pb_3()
                     .flex_shrink_0()
-                    .child(h_flex().gap_1().children(tabs)),
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(h_flex().gap_1().children(tabs))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .p_0p5()
+                                    .rounded(px(999.))
+                                    .bg(theme.muted.opacity(0.5))
+                                    .children(scope_tabs),
+                            ),
+                    )
+                    .children(recent_row),
             )
             .child(body)
             .into_any_element()

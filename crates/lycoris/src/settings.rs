@@ -521,6 +521,8 @@ pub struct AppSettings {
     pub playback_quality: Quality,
     pub download_path_style: DownloadPathStyle,
     pub sync_playback_history: bool,
+    pub autoplay: bool,
+    pub recent_searches: Vec<String>,
     pub shuffle: bool,
     pub repeat_mode: RepeatMode,
     #[serde(alias = "lyric_frame_rate")]
@@ -569,6 +571,8 @@ impl Default for AppSettings {
             playback_quality: Quality::default(),
             download_path_style: DownloadPathStyle::default(),
             sync_playback_history: true,
+            autoplay: true,
+            recent_searches: Vec::new(),
             shuffle: false,
             repeat_mode: RepeatMode::Off,
             lyric_highlight_frame_rate: FrameRate::Display,
@@ -632,6 +636,17 @@ impl AppSettings {
             self.current_playback = None;
         }
         self
+    }
+
+    pub fn record_recent_search(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_searches
+            .retain(|item| !item.eq_ignore_ascii_case(trimmed));
+        self.recent_searches.insert(0, trimmed.to_owned());
+        self.recent_searches.truncate(8);
     }
 
     pub fn active_color_theme(&self, appearance: WindowAppearance) -> ColorTheme {
@@ -1164,6 +1179,8 @@ mod tests {
             playback_quality: Quality::Aac,
             download_path_style: DownloadPathStyle::ArtistAlbumNested,
             sync_playback_history: false,
+            autoplay: true,
+            recent_searches: Vec::new(),
             shuffle: false,
             repeat_mode: RepeatMode::Off,
             lyric_highlight_frame_rate: FrameRate::Fps30,
@@ -1326,6 +1343,8 @@ mod tests {
             playback_quality: Quality::HiResLossless,
             download_path_style: DownloadPathStyle::ArtistAlbumFlat,
             sync_playback_history: false,
+            autoplay: false,
+            recent_searches: vec!["bach".to_owned()],
             shuffle: true,
             repeat_mode: RepeatMode::All,
             lyric_highlight_frame_rate: FrameRate::Fps120,

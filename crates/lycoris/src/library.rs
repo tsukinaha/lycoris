@@ -35,6 +35,7 @@ pub enum TrackTableEvent {
     TrackAlbum(Track),
     PlayNext(Track),
     EnqueueLast(Track),
+    StartStation(Track),
     AddToLibrary(Track),
     AddToPlaylist {
         playlist_id: String,
@@ -1162,6 +1163,7 @@ pub struct TrackTableDelegate {
     show_liked_actions: bool,
     show_covers: bool,
     is_album: bool,
+    filter_query: String,
     editable_playlists: Arc<Vec<(String, String)>>,
     available_width: Pixels,
     load_more_sender: mpsc::Sender<()>,
@@ -1186,6 +1188,7 @@ impl TrackTableDelegate {
             show_liked_actions: false,
             show_covers: true,
             is_album: false,
+            filter_query: String::new(),
             editable_playlists: Arc::new(Vec::new()),
             available_width: px(792.),
             load_more_sender,
@@ -1195,9 +1198,19 @@ impl TrackTableDelegate {
 
     fn rebuild_rows(&mut self) {
         self.rows.clear();
+        let query = self.filter_query.as_str();
+        let matches = |track: &Track| {
+            query.is_empty()
+                || track.title.to_lowercase().contains(query)
+                || track.artists.to_lowercase().contains(query)
+                || track.album.to_lowercase().contains(query)
+        };
         if self.is_album && has_multiple_discs(&self.tracks) {
             let mut current_disc: Option<u16> = None;
             for (track_ix, track) in self.tracks.iter().enumerate() {
+                if !matches(track) {
+                    continue;
+                }
                 let disc = track.disc_number.unwrap_or(1);
                 if current_disc != Some(disc) {
                     current_disc = Some(disc);
@@ -1206,9 +1219,24 @@ impl TrackTableDelegate {
                 self.rows.push(TableRow::Track(track_ix));
             }
         } else {
-            self.rows
-                .extend((0..self.tracks.len()).map(TableRow::Track));
+            self.rows.extend(
+                self.tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, track)| matches(track))
+                    .map(|(track_ix, _)| TableRow::Track(track_ix)),
+            );
         }
+    }
+
+    pub fn set_filter_query(&mut self, query: &str) -> bool {
+        let normalized = query.trim().to_lowercase();
+        if self.filter_query == normalized {
+            return false;
+        }
+        self.filter_query = normalized;
+        self.rebuild_rows();
+        true
     }
 
     pub fn track_index_for_row(&self, row_ix: usize) -> Option<usize> {
@@ -1253,6 +1281,8 @@ impl TrackTableDelegate {
                 let t_next = track.clone();
                 let s_last = sender.clone();
                 let t_last = track.clone();
+                let s_station = sender.clone();
+                let t_station = track.clone();
                 let s_dl = sender.clone();
                 let t_dl = track.clone();
                 let s_lib = sender.clone();
@@ -1265,6 +1295,9 @@ impl TrackTableDelegate {
                     }))
                     .item(PopupMenuItem::new("加入待播队列").on_click(move |_, _, _| {
                         let _ = s_last.send(TrackTableEvent::EnqueueLast(t_last.clone()));
+                    }))
+                    .item(PopupMenuItem::new("以此创建电台").on_click(move |_, _, _| {
+                        let _ = s_station.send(TrackTableEvent::StartStation(t_station.clone()));
                     }))
                     .separator()
                     .item(PopupMenuItem::new("下载歌曲").on_click(move |_, _, _| {
@@ -1414,6 +1447,7 @@ impl TrackTableDelegate {
         self.playback_active = false;
         self.show_liked_actions = *playlist_id == UserPlaylistId::Liked;
         self.is_album = matches!(playlist_id, UserPlaylistId::Album { .. });
+        self.filter_query.clear();
         self.show_covers = !self.is_album;
         self.columns = track_columns(self.available_width);
     }
@@ -1486,6 +1520,7 @@ impl TrackTableDelegate {
         self.show_liked_actions = false;
         self.show_covers = true;
         self.is_album = false;
+        self.filter_query.clear();
         self.columns = track_columns(self.available_width);
     }
 }

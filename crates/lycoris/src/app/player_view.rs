@@ -36,6 +36,7 @@ pub(super) struct PlayerInput {
     pub(super) browsed_tracks_empty: bool,
     pub(super) shuffle: bool,
     pub(super) repeat_mode: RepeatMode,
+    pub(super) autoplay: bool,
     pub(super) volume: f32,
     pub(super) color_theme: ColorTheme,
     pub(super) expanded: bool,
@@ -58,6 +59,7 @@ pub(super) enum PlayerAction {
     QueueTrack(String),
     RemoveQueueTrack(String),
     ClearUpcomingQueue,
+    ToggleAutoplay,
     Quality(Quality),
     PrefetchQuality,
     ToggleQuality,
@@ -117,6 +119,7 @@ impl PlayerControlsView {
                 browsed_tracks_empty: true,
                 shuffle: false,
                 repeat_mode: RepeatMode::Off,
+                autoplay: true,
                 volume,
                 color_theme,
                 expanded: false,
@@ -285,6 +288,7 @@ impl PlayerControlsView {
         let scroll = self.queue_scroll.clone();
         let current_mid = self.track.as_ref().map(|track| track.mid.clone());
         let controls = cx.entity().downgrade();
+        let autoplay = self.input.autoplay;
         let open_tracks = tracks.clone();
         let open_track = self.track.clone();
         let open_scroll = scroll.clone();
@@ -314,6 +318,8 @@ impl PlayerControlsView {
                 let scale = text_scale(cx);
                 let muted = cx.theme().muted_foreground;
                 let header_controls = controls.clone();
+                let autoplay_controls = controls.clone();
+                let primary = cx.theme().primary;
                 let can_clear = tracks.len() > 1;
                 let header = h_flex()
                     .justify_between()
@@ -326,13 +332,35 @@ impl PlayerControlsView {
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1()
                             .items_center()
                             .child(
                                 div()
+                                    .mr_1()
                                     .text_size(TEXT_SM * scale.small)
                                     .text_color(muted)
                                     .child(format!("{} 首", tracks.len())),
+                            )
+                            .child(
+                                Button::new("toggle-autoplay")
+                                    .debug_selector(|| "toggle-autoplay".to_owned())
+                                    .ghost()
+                                    .h(px(26.))
+                                    .px_2()
+                                    .rounded(px(999.))
+                                    .toggled(autoplay)
+                                    .tooltip("队列播完后自动续播相似曲目")
+                                    .child(
+                                        div()
+                                            .text_size(TEXT_XS * scale.small)
+                                            .text_color(if autoplay { primary } else { muted })
+                                            .child("∞ 自动续播"),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        let _ = autoplay_controls.update(cx, |_, cx| {
+                                            cx.emit(PlayerAction::ToggleAutoplay)
+                                        });
+                                    }),
                             )
                             .when(can_clear, |this| {
                                 this.child(
@@ -1062,6 +1090,22 @@ impl LyruneView {
                     self.notify_info(format!("已清空 {removed} 首待播歌曲"), cx);
                 }
             }
+            PlayerAction::ToggleAutoplay => {
+                let enabled = self.preferences.update(cx, |preferences, _| {
+                    preferences.settings.autoplay = !preferences.settings.autoplay;
+                    preferences.save();
+                    preferences.settings.autoplay
+                });
+                self.notify_info(
+                    if enabled {
+                        "已开启队列播完自动续播"
+                    } else {
+                        "已关闭自动续播"
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
             PlayerAction::ToggleMute => {
                 let settings = &self.preferences.read(cx).settings;
                 let volume = if settings.volume > 0. {
@@ -1157,6 +1201,7 @@ impl LyruneView {
                 .is_empty(),
             shuffle: state.shuffle,
             repeat_mode: state.repeat_mode,
+            autoplay: preferences.settings.autoplay,
             volume: preferences.settings.volume,
             color_theme: preferences.color_theme,
             expanded: self.cover_backdrop_expanded,

@@ -32,6 +32,8 @@ pub(super) struct NavigationInput {
     pub(super) can_navigate_back: bool,
     pub(super) can_navigate_forward: bool,
     pub(super) account_menu_open: bool,
+    pub(super) search_hints: Vec<String>,
+    pub(super) search_hints_open: bool,
 }
 
 pub(super) enum NavigationAction {
@@ -41,6 +43,9 @@ pub(super) enum NavigationAction {
     Downloads,
     Settings,
     SubmitSearch,
+    SearchInputChanged(String),
+    SelectSearchHint(String),
+    CloseSearchHints,
     ToggleAccount,
     Logout,
 }
@@ -71,10 +76,15 @@ impl NavigationView {
     ) -> Self {
         let subscriptions = vec![
             cx.observe(&account, |_, _, cx| cx.notify()),
-            cx.subscribe(&search_input, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     cx.emit(NavigationAction::SubmitSearch);
                 }
+                InputEvent::Change => {
+                    let value = this.search_input.read(cx).value().to_string();
+                    cx.emit(NavigationAction::SearchInputChanged(value));
+                }
+                _ => {}
             }),
         ];
         Self {
@@ -88,6 +98,8 @@ impl NavigationView {
                 can_navigate_back: false,
                 can_navigate_forward: false,
                 account_menu_open: false,
+                search_hints: Vec::new(),
+                search_hints_open: false,
             },
             _subscriptions: subscriptions,
             #[cfg(test)]
@@ -293,10 +305,14 @@ impl Render for NavigationView {
             .child(
                 div()
                     .id("search-input")
+                    .relative()
                     .when(client_decorations, |this| {
                         this.flex_1().min_w_0().max_w(search_width)
                     })
                     .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                        if this.input.search_hints_open {
+                            cx.emit(NavigationAction::CloseSearchHints);
+                        }
                         if this
                             .search_input
                             .read(cx)
@@ -320,6 +336,60 @@ impl Render for NavigationView {
                                 theme.muted_foreground,
                                 px(22.),
                             )),
+                    )
+                    .when(
+                        self.input.search_hints_open && !self.input.search_hints.is_empty(),
+                        |this| {
+                            let scale = text_scale(cx);
+                            let hints = self.input.search_hints.clone();
+                            let theme_bg = theme.popover;
+                            let theme_border = theme.border;
+                            let muted = theme.muted_foreground;
+                            this.child(
+                                deferred(
+                                    v_flex()
+                                        .absolute()
+                                        .top(px(46.))
+                                        .left_0()
+                                        .right_0()
+                                        .gap_0p5()
+                                        .p_1p5()
+                                        .rounded(theme.radius_lg)
+                                        .border_1()
+                                        .border_color(theme_border)
+                                        .bg(theme_bg)
+                                        .shadow_lg()
+                                        .occlude()
+                                        .children(hints.into_iter().enumerate().map(|(ix, hint)| {
+                                            let selected = hint.clone();
+                                            Button::new(("search-hint", ix))
+                                                .ghost()
+                                                .w_full()
+                                                .h(px(34.))
+                                                .px_2p5()
+                                                .child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .text_size(TEXT_SM * scale.body)
+                                                        .child(media_icon_hsla(
+                                                            MediaIcon::Search,
+                                                            muted,
+                                                            px(14.),
+                                                        ))
+                                                        .child(div().truncate().child(hint)),
+                                                )
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(NavigationAction::SelectSearchHint(
+                                                        selected.clone(),
+                                                    ));
+                                                }))
+                                        })),
+                                )
+                                .with_priority(15),
+                            )
+                        },
                     ),
             );
         let account = self.render_account(scale_factor, cx);
