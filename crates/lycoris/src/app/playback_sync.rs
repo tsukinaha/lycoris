@@ -250,6 +250,12 @@ impl Playback {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.check_sleep_timer(cx) {
+            return;
+        }
+        if self.poll_gapless_transition(cx) {
+            return;
+        }
         if self.state.load.track.is_none()
             && self.state.started
             && let Some(audio) = &self.state.audio
@@ -273,6 +279,10 @@ impl Playback {
             self.play_next(true, cx);
         } else {
             self.maybe_preload_next(cx);
+            self.maybe_arm_gapless(cx);
+        }
+        if !matches!(self.state.sleep_timer, super::playback::SleepTimer::Off) {
+            cx.notify();
         }
         if self.state.current_track.is_some()
             && self.state.last_persisted_at.elapsed() >= PLAYBACK_PERSIST_INTERVAL

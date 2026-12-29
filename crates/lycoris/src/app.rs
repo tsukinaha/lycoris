@@ -238,7 +238,9 @@ impl LyruneView {
     ) -> Self {
         bind_shortcuts(&settings.shortcuts, None, cx);
         let mut initial_errors = Vec::new();
-        let audio = match AudioPlayer::new() {
+        let audio = match AudioPlayer::with_device(settings.audio_output_device.as_deref())
+            .or_else(|_| AudioPlayer::new())
+        {
             Ok(player) => {
                 player.set_volume(settings.volume);
                 Some(Arc::new(player))
@@ -596,6 +598,7 @@ impl LyruneView {
             PlaybackEvent::VolumeChanged(volume) => self
                 .player_controls
                 .update(cx, |view, cx| view.reset_volume(*volume, cx)),
+            PlaybackEvent::Info(message) => self.notify_info(message.clone(), cx),
             PlaybackEvent::Error(message) => self.notify_error(message.clone(), cx),
             PlaybackEvent::PlaylistPlayed(_) => return,
             PlaybackEvent::PlayBrowsedTrack | PlaybackEvent::PlaylistLoaded(_) => {}
@@ -1206,6 +1209,30 @@ impl Render for LyruneView {
                                 playback
                                     .seek_by_shortcut(action.0 == ShortcutAction::SeekForward, cx)
                             })
+                        }
+                        ShortcutAction::ToggleLike => {
+                            this.handle_player_action(&PlayerAction::ToggleLike, window, cx)
+                        }
+                        ShortcutAction::ToggleLyrics => {
+                            this.handle_player_action(&PlayerAction::ToggleLyrics, window, cx)
+                        }
+                        ShortcutAction::ToggleMute => {
+                            this.handle_player_action(&PlayerAction::ToggleMute, window, cx)
+                        }
+                        ShortcutAction::VolumeUp | ShortcutAction::VolumeDown => {
+                            let step = if action.0 == ShortcutAction::VolumeUp {
+                                0.05
+                            } else {
+                                -0.05
+                            };
+                            let volume =
+                                (this.preferences.read(cx).settings.volume + step).clamp(0., 1.);
+                            this.player_controls
+                                .update(cx, |view, cx| view.set_volume(volume, window, cx));
+                            this.playback
+                                .update(cx, |playback, cx| playback.set_volume(volume, cx));
+                            this.preferences.read(cx).save();
+                            cx.notify();
                         }
                     }
                 }))

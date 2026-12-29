@@ -19,7 +19,7 @@ pub use cache::{
     audio_cache_limit_bytes, cache_key, default_download_dir, sanitize_filename,
     track_download_path, track_download_path_with_options,
 };
-pub use player::{AudioPlayer, PreparedPlayback};
+pub use player::{AudioPlayer, PreparedPlayback, list_output_devices};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DownloadOptions {

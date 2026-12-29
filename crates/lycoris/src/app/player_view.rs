@@ -15,6 +15,7 @@ use gpui_component::{
 use lycoris_api::{Quality, SearchArtist, Track};
 use smallvec::SmallVec;
 
+use super::playback::SleepTimerChoice;
 use super::progress_view::{PlaybackProgressView, ProgressInput};
 use super::{LyruneView, PLAYER_BAR_HEIGHT};
 use crate::design::{ButtonLabel as _, ColorTheme, TEXT_BASE, TEXT_SM, TEXT_XS, text_scale};
@@ -37,6 +38,7 @@ pub(super) struct PlayerInput {
     pub(super) shuffle: bool,
     pub(super) repeat_mode: RepeatMode,
     pub(super) autoplay: bool,
+    pub(super) sleep_timer_label: Option<String>,
     pub(super) volume: f32,
     pub(super) color_theme: ColorTheme,
     pub(super) expanded: bool,
@@ -60,6 +62,7 @@ pub(super) enum PlayerAction {
     RemoveQueueTrack(String),
     ClearUpcomingQueue,
     ToggleAutoplay,
+    SetSleepTimer(SleepTimerChoice),
     Quality(Quality),
     PrefetchQuality,
     ToggleQuality,
@@ -120,6 +123,7 @@ impl PlayerControlsView {
                 shuffle: false,
                 repeat_mode: RepeatMode::Off,
                 autoplay: true,
+                sleep_timer_label: None,
                 volume,
                 color_theme,
                 expanded: false,
@@ -279,6 +283,91 @@ impl PlayerControlsView {
                     )
                     .with_priority(20),
                 )
+            })
+            .into_any_element()
+    }
+
+    fn render_sleep_timer(
+        &self,
+        icon_foreground: &'static str,
+        icon_accent: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = self.input.sleep_timer_label.clone();
+        let active = label.is_some();
+        let controls = cx.entity().downgrade();
+        let scale = text_scale(cx);
+        let primary = cx.theme().primary;
+        let trigger = Button::new("sleep-timer")
+            .debug_selector(|| "sleep-timer".to_owned())
+            .ghost()
+            .rounded(px(999.))
+            .h(px(36.))
+            .when(!active, |btn| btn.w(px(36.)).p_0())
+            .when(active, |btn| btn.px_2())
+            .tooltip(match &label {
+                Some(rem) => format!("睡眠定时进行中（{rem}）"),
+                None => "睡眠定时".to_owned(),
+            })
+            .toggled(active)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(media_icon(
+                        MediaIcon::Clock,
+                        if active { icon_accent } else { icon_foreground },
+                        px(17.),
+                    ))
+                    .when_some(label, |row, rem| {
+                        row.child(
+                            div()
+                                .text_size(TEXT_XS * scale.small)
+                                .text_color(primary)
+                                .child(rem),
+                        )
+                    }),
+            );
+        Popover::new("sleep-timer-popover")
+            .anchor(Anchor::BottomRight)
+            .trigger(trigger)
+            .content(move |_, _, cx| {
+                let scale = text_scale(cx);
+                let muted = cx.theme().muted_foreground;
+                let choices = [
+                    ("关闭定时", SleepTimerChoice::Off),
+                    ("播完当前歌曲", SleepTimerChoice::EndOfTrack),
+                    ("15 分钟后暂停", SleepTimerChoice::Minutes(15)),
+                    ("30 分钟后暂停", SleepTimerChoice::Minutes(30)),
+                    ("45 分钟后暂停", SleepTimerChoice::Minutes(45)),
+                    ("60 分钟后暂停", SleepTimerChoice::Minutes(60)),
+                ];
+                v_flex()
+                    .w(px(176.))
+                    .gap_1()
+                    .p_1()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_size(TEXT_XS * scale.small)
+                            .font_medium()
+                            .text_color(muted)
+                            .child("睡眠定时"),
+                    )
+                    .children(choices.into_iter().enumerate().map(|(ix, (text, choice))| {
+                        let controls = controls.clone();
+                        Button::new(("sleep-timer-opt", ix))
+                            .ghost()
+                            .w_full()
+                            .h(px(34.))
+                            .sized_label(text, TEXT_SM * scale.body)
+                            .on_click(move |_, _, cx| {
+                                let _ = controls.update(cx, |_, cx| {
+                                    cx.emit(PlayerAction::SetSleepTimer(choice))
+                                });
+                            })
+                    }))
             })
             .into_any_element()
     }
@@ -544,11 +633,12 @@ impl Render for PlayerControlsView {
         let quality_selector = self.render_quality_selector(has_track, cx);
         let palette = self.input.color_theme.palette();
         let icon_foreground = palette.foreground;
+        let icon_accent = palette.primary;
         let queue = self.render_queue(icon_foreground, cx);
+        let sleep_timer = self.render_sleep_timer(icon_foreground, icon_accent, cx);
         let theme = cx.theme();
         let loading = self.input.loading;
         let show_pause = self.input.show_pause;
-        let icon_accent = palette.primary;
         let cover_size = player_cover_size(window);
         let cover = match self.input.cover.clone() {
             Some(cover) => div()
@@ -915,9 +1005,10 @@ impl Render for PlayerControlsView {
             .when(!narrow, |bar| {
                 bar.child(
                     h_flex()
-                        .w(if compact { px(280.) } else { px(336.) })
+                        .w(if compact { px(316.) } else { px(372.) })
                         .justify_end()
                         .gap_2()
+                        .child(sleep_timer)
                         .child(queue)
                         .child(quality_selector)
                         .child(
@@ -1106,6 +1197,10 @@ impl LyruneView {
                 );
                 cx.notify();
             }
+            PlayerAction::SetSleepTimer(choice) => {
+                self.playback
+                    .update(cx, |playback, cx| playback.set_sleep_timer(*choice, cx));
+            }
             PlayerAction::ToggleMute => {
                 let settings = &self.preferences.read(cx).settings;
                 let volume = if settings.volume > 0. {
@@ -1202,6 +1297,7 @@ impl LyruneView {
             shuffle: state.shuffle,
             repeat_mode: state.repeat_mode,
             autoplay: preferences.settings.autoplay,
+            sleep_timer_label: self.playback.read(cx).sleep_timer_label(),
             volume: preferences.settings.volume,
             color_theme: preferences.color_theme,
             expanded: self.cover_backdrop_expanded,

@@ -368,10 +368,15 @@ pub(crate) enum ShortcutAction {
     SeekForward,
     PreviousTrack,
     NextTrack,
+    ToggleLike,
+    ToggleLyrics,
+    VolumeUp,
+    VolumeDown,
+    ToggleMute,
 }
 
 impl ShortcutAction {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::NavigateBack,
         Self::NavigateForward,
         Self::TogglePlayback,
@@ -379,6 +384,11 @@ impl ShortcutAction {
         Self::SeekForward,
         Self::PreviousTrack,
         Self::NextTrack,
+        Self::ToggleLike,
+        Self::ToggleLyrics,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::ToggleMute,
     ];
 }
 
@@ -392,6 +402,11 @@ pub(crate) struct Shortcuts {
     seek_forward_shortcut: Option<String>,
     previous_track_shortcut: Option<String>,
     next_track_shortcut: Option<String>,
+    toggle_like_shortcut: Option<String>,
+    toggle_lyrics_shortcut: Option<String>,
+    volume_up_shortcut: Option<String>,
+    volume_down_shortcut: Option<String>,
+    toggle_mute_shortcut: Option<String>,
 }
 
 impl Default for Shortcuts {
@@ -409,6 +424,11 @@ impl Default for Shortcuts {
             seek_forward_shortcut: Some("right".into()),
             previous_track_shortcut: Some(format!("{track_modifier}-left")),
             next_track_shortcut: Some(format!("{track_modifier}-right")),
+            toggle_like_shortcut: Some(format!("{track_modifier}-l")),
+            toggle_lyrics_shortcut: Some("l".into()),
+            volume_up_shortcut: Some("up".into()),
+            volume_down_shortcut: Some("down".into()),
+            toggle_mute_shortcut: Some("m".into()),
         }
     }
 }
@@ -423,6 +443,11 @@ impl Shortcuts {
             ShortcutAction::SeekForward => &self.seek_forward_shortcut,
             ShortcutAction::PreviousTrack => &self.previous_track_shortcut,
             ShortcutAction::NextTrack => &self.next_track_shortcut,
+            ShortcutAction::ToggleLike => &self.toggle_like_shortcut,
+            ShortcutAction::ToggleLyrics => &self.toggle_lyrics_shortcut,
+            ShortcutAction::VolumeUp => &self.volume_up_shortcut,
+            ShortcutAction::VolumeDown => &self.volume_down_shortcut,
+            ShortcutAction::ToggleMute => &self.toggle_mute_shortcut,
         }
         .as_deref()
     }
@@ -436,6 +461,11 @@ impl Shortcuts {
             ShortcutAction::SeekForward => &mut self.seek_forward_shortcut,
             ShortcutAction::PreviousTrack => &mut self.previous_track_shortcut,
             ShortcutAction::NextTrack => &mut self.next_track_shortcut,
+            ShortcutAction::ToggleLike => &mut self.toggle_like_shortcut,
+            ShortcutAction::ToggleLyrics => &mut self.toggle_lyrics_shortcut,
+            ShortcutAction::VolumeUp => &mut self.volume_up_shortcut,
+            ShortcutAction::VolumeDown => &mut self.volume_down_shortcut,
+            ShortcutAction::ToggleMute => &mut self.toggle_mute_shortcut,
         } = binding;
     }
 
@@ -521,6 +551,7 @@ pub struct AppSettings {
     #[serde(flatten)]
     pub(crate) shortcuts: Shortcuts,
     pub playback_quality: Quality,
+    pub audio_output_device: Option<String>,
     pub download_path_style: DownloadPathStyle,
     pub download_dir: Option<String>,
     pub download_concurrency: usize,
@@ -577,6 +608,7 @@ impl Default for AppSettings {
             navigation_history_limit: DEFAULT_NAVIGATION_HISTORY_LIMIT,
             shortcuts: Shortcuts::default(),
             playback_quality: Quality::default(),
+            audio_output_device: None,
             download_path_style: DownloadPathStyle::default(),
             download_dir: None,
             download_concurrency: 2,
@@ -1221,6 +1253,7 @@ mod tests {
                 ..Shortcuts::default()
             },
             playback_quality: Quality::Aac,
+            audio_output_device: None,
             download_path_style: DownloadPathStyle::ArtistAlbumNested,
             download_dir: None,
             download_concurrency: 2,
@@ -1389,8 +1422,14 @@ mod tests {
                 seek_forward_shortcut: Some("shift-right".into()),
                 previous_track_shortcut: Some("shift-left".into()),
                 next_track_shortcut: Some("ctrl-;".into()),
+                toggle_like_shortcut: Some("ctrl-l".into()),
+                toggle_lyrics_shortcut: Some("l".into()),
+                volume_up_shortcut: Some("up".into()),
+                volume_down_shortcut: Some("down".into()),
+                toggle_mute_shortcut: Some("m".into()),
             },
             playback_quality: Quality::HiResLossless,
+            audio_output_device: Some("Built-in Audio".to_owned()),
             download_path_style: DownloadPathStyle::ArtistAlbumFlat,
             download_dir: Some("/tmp/music".to_owned()),
             download_concurrency: 3,

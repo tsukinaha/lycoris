@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use rodio::cpal::traits::{DeviceTrait as _, HostTrait as _};
 use rodio::decoder::DecoderError;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source as _};
 use tokio_util::sync::CancellationToken;
@@ -146,10 +147,28 @@ impl PreparedPlayback {
     }
 }
 
+pub fn list_output_devices() -> Vec<String> {
+    let host = rodio::cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for device in devices {
+        if let Ok(desc) = device.description() {
+            let name = desc.name().trim().to_owned();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 pub struct AudioPlayer {
     _device: MixerDeviceSink,
     player: Player,
     active_stream: Mutex<Option<CancellationToken>>,
+    next_stream: Mutex<Option<CancellationToken>>,
     position: Mutex<PlaybackPosition>,
 }
 
@@ -170,16 +189,79 @@ struct SmoothClock {
 
 impl AudioPlayer {
     pub fn new() -> Result<Self> {
-        let mut device =
-            DeviceSinkBuilder::open_default_sink().context("无法打开默认音频输出设备")?;
+        Self::with_device(None)
+    }
+
+    pub fn with_device(device_name: Option<&str>) -> Result<Self> {
+        let mut device = if let Some(target) = device_name.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let host = rodio::cpal::default_host();
+            let matched = host.output_devices().ok().and_then(|devices| {
+                devices.into_iter().find(|dev| {
+                    dev.description()
+                        .ok()
+                        .is_some_and(|desc| desc.name().trim() == target)
+                })
+            });
+            match matched {
+                Some(dev) => DeviceSinkBuilder::from_device(dev)
+                    .context("无法初始化所选音频输出设备")?
+                    .open_sink_or_fallback()
+                    .with_context(|| format!("无法打开音频输出设备“{target}”"))?,
+                None => anyhow::bail!("未找到音频输出设备“{target}”"),
+            }
+        } else {
+            DeviceSinkBuilder::open_default_sink().context("无法打开默认音频输出设备")?
+        };
         device.log_on_drop(false);
         let player = Player::connect_new(device.mixer());
         Ok(Self {
             _device: device,
             player,
             active_stream: Mutex::new(None),
+            next_stream: Mutex::new(None),
             position: Mutex::new(PlaybackPosition::default()),
         })
+    }
+
+    /// 将已预加载完成的下一曲目直接追加至 rodio 播放队列，实现采样级无缝切歌。
+    pub fn append_gapless(&self, playback: PreparedPlayback) {
+        let PreparedPlayback {
+            decoder,
+            cancellation,
+            ..
+        } = playback;
+        let cancellation = cancellation.into_inner();
+        if let Some(old_next) = self
+            .next_stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(cancellation.unwrap_or_default())
+        {
+            old_next.cancel();
+        }
+        self.player.append(decoder);
+    }
+
+    pub fn queued_len(&self) -> usize {
+        self.player.len()
+    }
+
+    /// 当前一首播完且 rodio 已自动切入预追加的下一首时，同步切换活动流令牌并重置进度原点。
+    pub fn complete_gapless_transition(&self) {
+        let next = self
+            .next_stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        *self
+            .active_stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        *self
+            .position
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = PlaybackPosition::default();
     }
 
     pub fn replace(&self, playback: PreparedPlayback, autoplay: bool) -> Result<()> {
@@ -275,6 +357,14 @@ impl AudioPlayer {
     fn cancel_active_stream(&self) {
         if let Some(cancellation) = self
             .active_stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            cancellation.cancel();
+        }
+        if let Some(cancellation) = self
+            .next_stream
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()

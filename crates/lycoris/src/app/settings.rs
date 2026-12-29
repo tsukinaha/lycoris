@@ -17,7 +17,9 @@ use gpui_component::{
     v_flex,
 };
 use lycoris_api::Quality;
-use lycoris_audio::{DownloadPathStyle, audio_cache_limit_bytes, default_download_dir};
+use lycoris_audio::{
+    DownloadPathStyle, audio_cache_limit_bytes, default_download_dir, list_output_devices,
+};
 
 use super::preferences::Preferences;
 use super::{
@@ -201,6 +203,7 @@ pub(super) enum SettingsAction {
     CheckOnStartup(bool),
     WindowDecoration(WindowDecoration),
     Quality(Quality),
+    AudioOutputDevice(Option<String>),
     DownloadPathStyle(DownloadPathStyle),
     DownloadDir(Option<String>),
     DownloadConcurrency(usize),
@@ -216,7 +219,7 @@ pub(super) enum SettingsAction {
     AudioCacheLimit(u64),
     ImageCacheCapacity(usize),
     HistoryLimit(usize),
-    Shortcuts(Shortcuts),
+    Shortcuts(Box<Shortcuts>),
     UiFontScale(UiFontScale),
     Scale {
         lyric: u32,
@@ -273,6 +276,11 @@ impl ShortcutAction {
             Self::SeekForward => "快进 5 秒",
             Self::PreviousTrack => "上一首",
             Self::NextTrack => "下一首",
+            Self::ToggleLike => "喜欢／取消喜欢",
+            Self::ToggleLyrics => "展开／收起歌词",
+            Self::VolumeUp => "增大音量",
+            Self::VolumeDown => "减小音量",
+            Self::ToggleMute => "静音／取消静音",
         }
     }
 }
@@ -280,6 +288,7 @@ impl ShortcutAction {
 pub(super) struct SettingsPage {
     preferences: Entity<Preferences>,
     settings_inputs: SettingsInputs,
+    audio_devices: Vec<String>,
     pub(super) settings_scroll_handle: ScrollHandle,
     pub(super) tab: SettingsTab,
     shortcut_focus: FocusHandle,
@@ -315,6 +324,16 @@ impl SettingsPage {
             ],
             preferences,
             settings_inputs,
+            audio_devices: {
+                #[cfg(not(test))]
+                {
+                    list_output_devices()
+                }
+                #[cfg(test)]
+                {
+                    Vec::new()
+                }
+            },
             settings_scroll_handle,
             tab,
             shortcut_focus: cx.focus_handle(),
@@ -575,7 +594,7 @@ impl SettingsPage {
                             Some((action, format!("此按键已用于「{}」", conflict.label())));
                     } else {
                         shortcuts.set_binding(action, Some(binding));
-                        cx.emit(SettingsAction::Shortcuts(shortcuts));
+                        cx.emit(SettingsAction::Shortcuts(Box::new(shortcuts)));
                     }
                 } else {
                     this.shortcut_error = Some((action, "不支持这个按键".into()));
@@ -1298,6 +1317,78 @@ impl SettingsPage {
                         SettingsAction::DownloadExportLrc,
                     )),
             );
+        let current_device = settings.audio_output_device.clone();
+        let current_device_label = current_device
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("系统默认")
+            .to_owned();
+        let devices = self.audio_devices.clone();
+        let page_entity = cx.entity();
+        let audio_device_section = v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(heading(MediaIcon::Volume, "音频输出设备", cx))
+                    .child(
+                        Button::new("refresh-audio-devices")
+                            .ghost()
+                            .h(px(28.))
+                            .px_2()
+                            .sized_label("刷新设备", TEXT_XS * scale.small)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.audio_devices = list_output_devices();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                Button::new("audio-output-device-picker")
+                    .outline()
+                    .h(px(38.))
+                    .px_3()
+                    .w_full()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .text_size(TEXT_SM * scale.body)
+                            .child(div().truncate().child(current_device_label))
+                            .child(
+                                div()
+                                    .text_size(TEXT_XS * scale.small)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("切换 ▾"),
+                            ),
+                    )
+                    .dropdown_menu(move |mut menu, window, _| {
+                        let page = page_entity.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("系统默认")
+                                .checked(current_device.is_none())
+                                .on_click(window.listener_for(&page, |_, _, _, cx| {
+                                    cx.emit(SettingsAction::AudioOutputDevice(None));
+                                })),
+                        );
+                        for device in &devices {
+                            let name = device.clone();
+                            let checked = current_device.as_deref() == Some(name.as_str());
+                            let page = page_entity.clone();
+                            menu = menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(
+                                window.listener_for(&page, move |_, _, _, cx| {
+                                    cx.emit(SettingsAction::AudioOutputDevice(Some(name.clone())));
+                                }),
+                            ));
+                        }
+                        menu
+                    }),
+            )
+            .child(hint(
+                "切换输出设备后立即生效，若所选设备断开将自动回退至系统默认。",
+                cx,
+            ));
         v_flex()
             .gap_5()
             .child(
@@ -1315,6 +1406,7 @@ impl SettingsPage {
                             .children(choices),
                     ),
             )
+            .child(section(cx).child(audio_device_section))
             .child(
                 section(cx).child(
                     grid(if narrow { 1 } else { 2 })
@@ -1588,6 +1680,10 @@ impl SettingsPage {
                         ShortcutAction::TogglePlayback => MediaIcon::Play,
                         ShortcutAction::PreviousTrack => MediaIcon::SkipBack,
                         ShortcutAction::NextTrack => MediaIcon::SkipForward,
+                        ShortcutAction::ToggleLike => MediaIcon::Heart,
+                        ShortcutAction::ToggleLyrics => MediaIcon::Music,
+                        ShortcutAction::VolumeUp | ShortcutAction::VolumeDown => MediaIcon::Volume,
+                        ShortcutAction::ToggleMute => MediaIcon::VolumeMuted,
                     };
                     let recording = self
                         .shortcut_recording
@@ -1704,13 +1800,18 @@ impl SettingsPage {
                                     ShortcutAction::SeekForward,
                                     ShortcutAction::PreviousTrack,
                                     ShortcutAction::NextTrack,
+                                    ShortcutAction::VolumeUp,
+                                    ShortcutAction::VolumeDown,
+                                    ShortcutAction::ToggleMute,
                                 ],
                             ))
                             .child(shortcut_group(
-                                "页面导航",
+                                "页面与常用操作",
                                 &[
                                     ShortcutAction::NavigateBack,
                                     ShortcutAction::NavigateForward,
+                                    ShortcutAction::ToggleLike,
+                                    ShortcutAction::ToggleLyrics,
                                 ],
                             )),
                     ),
@@ -1880,6 +1981,28 @@ impl LyruneView {
                 self.set_window_decoration(*decoration, window, cx)
             }
             SettingsAction::Quality(quality) => self.set_preferred_playback_quality(*quality, cx),
+            SettingsAction::AudioOutputDevice(device) => {
+                if self.preferences.read(cx).settings.audio_output_device == *device {
+                    return;
+                }
+                let result = self.playback.update(cx, |playback, cx| {
+                    playback.switch_audio_device(device.as_deref(), cx)
+                });
+                match result {
+                    Ok(()) => {
+                        self.preferences.update(cx, |preferences, cx| {
+                            preferences.settings.audio_output_device = device.clone();
+                            cx.notify();
+                        });
+                        self.preferences.read(cx).save();
+                        let label = device.as_deref().unwrap_or("系统默认");
+                        self.notify_success(format!("已切换音频输出设备：{label}"), cx);
+                    }
+                    Err(error) => {
+                        self.notify_error(format!("切换音频输出设备失败：{error:#}"), cx);
+                    }
+                }
+            }
             SettingsAction::DownloadPathStyle(style) => {
                 if self.preferences.read(cx).settings.download_path_style == *style {
                     return;
@@ -1984,6 +2107,7 @@ impl LyruneView {
             SettingsAction::ImageCacheCapacity(value) => self.set_image_cache_capacity(*value, cx),
             SettingsAction::HistoryLimit(value) => self.set_navigation_history_limit(*value, cx),
             SettingsAction::Shortcuts(shortcuts) => {
+                let shortcuts = shortcuts.as_ref();
                 let previous = &self.preferences.read(cx).settings.shortcuts;
                 if previous != shortcuts {
                     let previous = previous.clone();
@@ -2423,7 +2547,7 @@ mod tests {
             cx.subscribe(&page, move |_, event: &SettingsAction, cx| {
                 if let SettingsAction::Shortcuts(shortcuts) = event {
                     bind_shortcuts(shortcuts, Some(&previous), cx);
-                    received.borrow_mut().push(shortcuts.clone());
+                    received.borrow_mut().push((**shortcuts).clone());
                 }
             })
         });

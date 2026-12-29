@@ -38,7 +38,30 @@ const TRACK_PRESENTATION_TIMEOUT: Duration = Duration::from_millis(450);
 const PRELOAD_MIN_ELAPSED: Duration = Duration::from_secs(5);
 const PRELOAD_REMAINING_THRESHOLD: Duration = Duration::from_secs(25);
 const PRELOAD_READY_TTL: Duration = Duration::from_secs(10 * 60);
+const GAPLESS_ARM_REMAINING: Duration = Duration::from_secs(6);
+const GAPLESS_MIN_DURATION: Duration = Duration::from_secs(10);
 const PLAY_HISTORY_START_THRESHOLD: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SleepTimer {
+    #[default]
+    Off,
+    EndOfTrack,
+    Until(Instant),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SleepTimerChoice {
+    Off,
+    EndOfTrack,
+    Minutes(u64),
+}
+
+pub(super) struct QueuedGapless {
+    pub(super) track_index: usize,
+    pub(super) location: PlaybackLocation,
+    pub(super) available_qualities: Vec<Quality>,
+}
 
 struct PlayHistorySession {
     client: ProtocolClient,
@@ -185,6 +208,21 @@ impl TrackPreload {
         }
     }
 
+    fn take_ready(&mut self, target: &PreloadKey, now: Instant) -> Option<PreloadedPlayback> {
+        match &self.entry {
+            Some(PreloadEntry::Ready { key, prepared })
+                if key == target
+                    && now.saturating_duration_since(prepared.prepared_at) < PRELOAD_READY_TTL =>
+            {
+                let Some(PreloadEntry::Ready { prepared, .. }) = self.entry.take() else {
+                    unreachable!()
+                };
+                Some(prepared)
+            }
+            _ => None,
+        }
+    }
+
     fn take_or_adopt(&mut self, target: &PreloadKey, now: Instant) -> PreloadClaim {
         match &mut self.entry {
             Some(PreloadEntry::Ready { key, prepared })
@@ -266,6 +304,7 @@ pub(super) enum PlaybackEvent {
     VolumeChanged(f32),
     PlaylistLoaded(SharedPlaylistResource),
     PlaylistPlayed(UserPlaylistId),
+    Info(String),
     Error(String),
 }
 
@@ -324,6 +363,8 @@ impl Playback {
         self.state.queue_generation = self.state.queue_generation.wrapping_add(1);
         self.state.load.invalidate();
         self.state.preload.invalidate();
+        self.state.gapless_queued = None;
+        self.state.sleep_timer = SleepTimer::Off;
         self.cancel_history_sync();
         self.stop_source(SourceEnd::Finish(PlayEndReason::SelectedDifferentItem));
     }
@@ -355,6 +396,233 @@ impl Playback {
     pub(super) fn notify_error(&self, message: impl Into<String>, cx: &mut Context<Self>) {
         cx.emit(PlaybackEvent::Error(message.into()));
     }
+
+    pub(super) fn notify_info(&self, message: impl Into<String>, cx: &mut Context<Self>) {
+        cx.emit(PlaybackEvent::Info(message.into()));
+    }
+
+    pub(super) fn set_sleep_timer(&mut self, choice: SleepTimerChoice, cx: &mut Context<Self>) {
+        self.state.sleep_timer = match choice {
+            SleepTimerChoice::Off => SleepTimer::Off,
+            SleepTimerChoice::EndOfTrack => SleepTimer::EndOfTrack,
+            SleepTimerChoice::Minutes(mins) => {
+                SleepTimer::Until(Instant::now() + Duration::from_secs(mins * 60))
+            }
+        };
+        if matches!(self.state.sleep_timer, SleepTimer::EndOfTrack) {
+            self.state.gapless_queued = None;
+        }
+        let message = match choice {
+            SleepTimerChoice::Off => "已关闭睡眠定时".to_owned(),
+            SleepTimerChoice::EndOfTrack => "睡眠定时：当前歌曲播完后暂停".to_owned(),
+            SleepTimerChoice::Minutes(mins) => format!("睡眠定时：{mins} 分钟后自动暂停"),
+        };
+        self.notify_info(message, cx);
+        cx.notify();
+    }
+
+    pub(super) fn sleep_timer_label(&self) -> Option<String> {
+        match self.state.sleep_timer {
+            SleepTimer::Off => None,
+            SleepTimer::EndOfTrack => Some("本曲".to_owned()),
+            SleepTimer::Until(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let total_secs = remaining.as_secs();
+                let mins = total_secs / 60;
+                let secs = total_secs % 60;
+                Some(format!("{mins:02}:{secs:02}"))
+            }
+        }
+    }
+
+    pub(super) fn switch_audio_device(
+        &mut self,
+        device_name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let current_track = self.state.current_track;
+        let current_pos = self.state.position;
+        let was_playing = self
+            .state
+            .audio
+            .as_deref()
+            .is_some_and(AudioPlayer::is_playing);
+        let active_quality = self.state.active_quality;
+        let volume = self.preferences.read(cx).settings.volume;
+
+        let new_player = AudioPlayer::with_device(device_name)?;
+        new_player.set_volume(volume);
+
+        self.stop_source(SourceEnd::Reload);
+        self.state.gapless_queued = None;
+        self.state.audio = Some(Arc::new(new_player));
+        if let Some(index) = current_track {
+            self.start_playback(index, current_pos, Some(active_quality), was_playing, cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn check_sleep_timer(&mut self, cx: &mut Context<Self>) -> bool {
+        if let SleepTimer::Until(deadline) = self.state.sleep_timer
+            && Instant::now() >= deadline
+        {
+            self.state.sleep_timer = SleepTimer::Off;
+            if let Some(audio) = &self.state.audio
+                && audio.is_playing()
+            {
+                audio.toggle();
+            }
+            self.wake_playback_tick();
+            self.persist_current_playback(cx);
+            #[cfg(target_os = "linux")]
+            {
+                self.sync_mpris(false, cx);
+                self.sync_inhibit();
+            }
+            self.notify_info("睡眠定时已到，已自动暂停播放", cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// 曲目尾声自动把预加载完成的下一首无缝追加到 `rodio::Player`。
+    pub(super) fn maybe_arm_gapless(&mut self, cx: &mut Context<Self>) {
+        if self.state.gapless_queued.is_some()
+            || self.state.load.track.is_some()
+            || !self.state.started
+            || matches!(self.state.sleep_timer, SleepTimer::EndOfTrack)
+        {
+            return;
+        }
+        let Some(audio) = &self.state.audio else {
+            return;
+        };
+        if !audio.is_playing() || audio.queued_len() != 1 {
+            return;
+        }
+        let Some(duration) = self.state.duration() else {
+            return;
+        };
+        if duration < GAPLESS_MIN_DURATION
+            || duration.saturating_sub(self.state.position) > GAPLESS_ARM_REMAINING
+        {
+            return;
+        }
+        let Some(next_idx) = self.state.next_track(true) else {
+            return;
+        };
+        if Some(next_idx) == self.state.current_track {
+            return;
+        }
+        let desired_quality = self.preferences.read(cx).settings.playback_quality;
+        let Some(next_track) = self
+            .state
+            .queue
+            .as_ref()
+            .and_then(|q| q.tracks.get(next_idx))
+            .cloned()
+        else {
+            return;
+        };
+        let key = PreloadKey {
+            track_mid: next_track.mid.clone(),
+            quality: desired_quality,
+        };
+        let Some(prepared) = self.state.preload.take_ready(&key, Instant::now()) else {
+            return;
+        };
+        audio.append_gapless(prepared.playback);
+        self.state.gapless_queued = Some(QueuedGapless {
+            track_index: next_idx,
+            location: prepared.location,
+            available_qualities: prepared.available_qualities,
+        });
+    }
+
+    /// 当 `rodio::Player` 已平滑切入预追加的下一首时，同步应用状态与歌词。
+    pub(super) fn poll_gapless_transition(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.gapless_queued.is_none() || self.state.load.track.is_some() {
+            return false;
+        }
+        let Some(audio) = self.state.audio.clone() else {
+            return false;
+        };
+        if audio.queued_len() > 1 {
+            return false;
+        }
+        let Some(queued) = self.state.gapless_queued.take() else {
+            return false;
+        };
+        if audio.is_empty() {
+            return false;
+        }
+        let Some(track) = self
+            .state
+            .queue
+            .as_ref()
+            .and_then(|q| q.tracks.get(queued.track_index))
+            .cloned()
+        else {
+            return false;
+        };
+
+        self.flush_history_end(PlayEndReason::NaturalEnd);
+        audio.complete_gapless_transition();
+        self.state.current_track = Some(queued.track_index);
+        self.state.active_quality = queued.location.quality;
+        self.state.location = Some(queued.location);
+        self.state.available_qualities = queued.available_qualities;
+        self.state.position = Duration::ZERO;
+        self.state.started = true;
+        self.state.waiting_for_recommendation = false;
+
+        if let (Some(client), Some(credential)) = (
+            self.protocol_client.clone(),
+            self.account.read(cx).credential.clone(),
+        ) {
+            let playback = cx.weak_entity();
+            self.lyrics.update(cx, |lyrics, cx| {
+                lyrics.ensure_track_lyrics(
+                    client.clone(),
+                    credential.clone(),
+                    track.clone(),
+                    false,
+                    playback,
+                    cx,
+                );
+            });
+            self.history_session = Some(PlayHistorySession {
+                client,
+                credential,
+                track: track.as_ref().clone(),
+                container: self.state.queue.as_ref().map(|q| q.playlist_id.clone()),
+                persistent_id: PlayActivityReport::new_persistent_id(),
+                start_position: Duration::ZERO,
+                last_position: Duration::ZERO,
+                started_reported: false,
+                ended_reported: false,
+            });
+        }
+
+        let generation = self.state.load.invalidate();
+        cx.emit(PlaybackEvent::TrackStarted {
+            mid: track.mid.clone(),
+            duration: Duration::from_secs(track.duration_seconds),
+            position: Duration::ZERO,
+            generation,
+        });
+        self.persist_current_playback(cx);
+        #[cfg(target_os = "linux")]
+        {
+            self.sync_mpris(true, cx);
+            self.sync_inhibit();
+        }
+        self.maybe_load_queue_recommendations(false, cx);
+        cx.notify();
+        true
+    }
 }
 
 // 播放会话独立于当前浏览页和窗口控件；关闭窗口后仍由应用实体持有。
@@ -373,6 +641,8 @@ pub(super) struct PlaybackState {
     pub(super) current_track: Option<usize>,
     pub(super) load: PlaybackLoad,
     pub(super) preload: TrackPreload,
+    pub(super) gapless_queued: Option<QueuedGapless>,
+    pub(super) sleep_timer: SleepTimer,
     // 表示音源已装入播放器；暂停时仍为 true，用于区分暂停与尚未开始/已经停止。
     pub(super) started: bool,
     pub(super) location: Option<PlaybackLocation>,
@@ -400,6 +670,8 @@ impl PlaybackState {
             current_track: None,
             load: PlaybackLoad::default(),
             preload: TrackPreload::default(),
+            gapless_queued: None,
+            sleep_timer: SleepTimer::Off,
             started: false,
             location: None,
             active_quality: settings.playback_quality,
@@ -422,6 +694,7 @@ impl PlaybackState {
 
     fn end_source(&mut self, _played: Duration, _end: SourceEnd) {
         self.started = false;
+        self.gapless_queued = None;
     }
 
     pub(super) fn replace_queue(&mut self, queue: PlaybackQueue) -> u64 {
@@ -433,6 +706,7 @@ impl PlaybackState {
         self.queue_play_pending = true;
         self.queue_version = self.queue_version.wrapping_add(1);
         self.preload.invalidate();
+        self.gapless_queued = None;
         self.queue_generation
     }
 
@@ -1273,6 +1547,23 @@ impl Playback {
             PlayEndReason::SkippedForwards
         };
         self.flush_history_end(end_reason);
+        if automatic && matches!(self.state.sleep_timer, SleepTimer::EndOfTrack) {
+            self.state.sleep_timer = SleepTimer::Off;
+            self.state.load.invalidate();
+            self.stop_source(SourceEnd::Finish(end_reason));
+            self.state.load.clear();
+            self.wake_playback_tick();
+            self.state.position = self.state.duration().unwrap_or_default();
+            self.persist_current_playback(cx);
+            #[cfg(target_os = "linux")]
+            {
+                self.sync_mpris(false, cx);
+                self.sync_inhibit();
+            }
+            self.notify_info("当前曲目播放完毕，睡眠定时已暂停播放", cx);
+            cx.notify();
+            return;
+        }
         let continuation = self
             .state
             .queue
