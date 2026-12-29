@@ -1401,7 +1401,7 @@ impl SettingsPage {
                             .child(hint("应用于后续加载的歌曲", cx)),
                     )
                     .child(
-                        grid(if narrow { 2 } else { 4 })
+                        grid(if narrow { 2 } else { 5 })
                             .gap(px(10.))
                             .children(choices),
                     ),

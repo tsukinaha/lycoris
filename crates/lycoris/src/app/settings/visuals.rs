@@ -97,6 +97,7 @@ pub(super) fn waveform(quality: Quality, tint: Hsla) -> Div {
     let heights: &[f32] = match quality {
         Quality::Aac => &[5., 10., 16., 9., 5.],
         Quality::AacBinaural => &[6., 11., 18., 12., 21., 11., 6.],
+        Quality::DolbyAtmos => &[7., 16., 12., 23., 14., 23., 12., 16., 7.],
         Quality::Lossless => &[6., 14., 10., 20., 12., 17., 10., 13., 5.],
         Quality::HiResLossless => &[
             5., 11., 19., 12., 22., 10., 19., 26., 13., 23., 17., 10., 20., 12., 16., 9., 5.,

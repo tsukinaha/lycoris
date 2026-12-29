@@ -1,4 +1,5 @@
 mod cache;
+mod eac3;
 mod metadata;
 mod player;
 
@@ -72,6 +73,7 @@ pub async fn prepare_playback(
     track: &Track,
     desired_quality: Quality,
     resume_at: Duration,
+    device_channels: u16,
     mut options: Arc<[PlaybackOption]>,
     sender: &mpsc::Sender<PlaybackLoadEvent>,
     cancel: &CancellationToken,
@@ -159,7 +161,7 @@ pub async fn prepare_playback(
 
         anyhow::ensure!(!cancel.is_cancelled(), "音源准备已取消");
         let complete_key = stream.source.complete_key().map(str::to_owned);
-        let playback = PreparedPlayback::prepare(stream, resume_at, cancel).await;
+        let playback = PreparedPlayback::prepare(stream, resume_at, device_channels, cancel).await;
         if let Err(error) = &playback
             && let Some(key) = complete_key
             && PreparedPlayback::invalid_audio(error)

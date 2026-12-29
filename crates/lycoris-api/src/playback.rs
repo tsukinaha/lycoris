@@ -155,6 +155,8 @@ fn collect_hls_options(adam_id: &str, master_url: &str) -> Result<Vec<PlaybackOp
 fn pick_best_variants(master: &MasterPlaylist) -> Vec<(Quality, &Variant)> {
     let mut best_aac: Option<&Variant> = None;
     let mut best_binaural: Option<&Variant> = None;
+    let mut best_atmos: Option<&Variant> = None;
+    let mut best_ac3_fallback: Option<&Variant> = None;
     let mut best_lossless: Option<&Variant> = None;
     let mut best_hires: Option<&Variant> = None;
 
@@ -170,6 +172,16 @@ fn pick_best_variants(master: &MasterPlaylist) -> Vec<(Quality, &Variant)> {
                     best_binaural = Some(variant);
                 }
             }
+            Grade::Ec3 => {
+                if best_atmos.is_none_or(|cur| variant_score(variant) > variant_score(cur)) {
+                    best_atmos = Some(variant);
+                }
+            }
+            Grade::Ac3 => {
+                if best_ac3_fallback.is_none_or(|cur| variant_score(variant) > variant_score(cur)) {
+                    best_ac3_fallback = Some(variant);
+                }
+            }
             Grade::Alac => {
                 let sr = variant.sample_rate.trim().parse::<u32>().unwrap_or(44_100);
                 if sr > 48_000 {
@@ -182,13 +194,11 @@ fn pick_best_variants(master: &MasterPlaylist) -> Vec<(Quality, &Variant)> {
                     best_lossless = Some(variant);
                 }
             }
-            // symphonia 不含 E-AC-3 / AC-3 解码器，跳过不可解码变体；AacLegacy 仅兜底。
             Grade::AacLegacy | Grade::AacDownmix => {
                 if best_aac.is_none() {
                     best_aac = Some(variant);
                 }
             }
-            Grade::Ec3 | Grade::Ac3 => {}
         }
     }
 
@@ -198,6 +208,9 @@ fn pick_best_variants(master: &MasterPlaylist) -> Vec<(Quality, &Variant)> {
     }
     if let Some(v) = best_binaural {
         out.push((Quality::AacBinaural, v));
+    }
+    if let Some(v) = best_atmos.or(best_ac3_fallback) {
+        out.push((Quality::DolbyAtmos, v));
     }
     if let Some(v) = best_lossless {
         out.push((Quality::Lossless, v));
@@ -456,4 +469,54 @@ fn fetch_fairplay_key(
     client
         .content_key(request_adam_id, key_uri)
         .map_err(|e| anyhow!("请求 FairPlay 密钥失败：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use am_media::hls::{MasterPlaylist, Variant};
+
+    use super::pick_best_variants;
+    use crate::models::Quality;
+
+    #[test]
+    fn pick_best_variants_selects_dolby_atmos_ec3_alongside_other_tiers() {
+        let variant = |codecs: &str, audio: &str, sr: &str, bd: &str, bw: u64| Variant {
+            uri: format!("{audio}.m3u8"),
+            codecs: codecs.into(),
+            audio: audio.into(),
+            bandwidth: bw,
+            sample_rate: sr.into(),
+            channels: "2".into(),
+            bit_depth: bd.into(),
+        };
+        let master = MasterPlaylist {
+            variants: vec![
+                variant("mp4a.40.2", "audio-stereo-256", "44100", "", 256_000),
+                variant("mp4a.40.2", "audio-stereo-256-binaural", "48000", "", 256_000),
+                variant("ec-3", "audio-atmos-2768", "48000", "", 768_000),
+                variant("alac", "audio-alac-stereo-48000-24", "48000", "24", 1_500_000),
+                variant("alac", "audio-alac-stereo-192000-24", "192000", "24", 5_000_000),
+            ],
+            ..Default::default()
+        };
+        let picked = pick_best_variants(&master);
+        let qualities: Vec<Quality> = picked.iter().map(|(q, _)| *q).collect();
+        assert_eq!(
+            qualities,
+            vec![
+                Quality::Aac,
+                Quality::AacBinaural,
+                Quality::DolbyAtmos,
+                Quality::Lossless,
+                Quality::HiResLossless,
+            ]
+        );
+        let atmos = picked
+            .iter()
+            .find(|(q, _)| *q == Quality::DolbyAtmos)
+            .unwrap()
+            .1;
+        assert_eq!(atmos.codecs, "ec-3");
+        assert_eq!(atmos.bandwidth, 768_000);
+    }
 }

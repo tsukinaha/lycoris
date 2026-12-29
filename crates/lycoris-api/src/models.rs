@@ -292,7 +292,8 @@ pub struct DownloadMetadata {
     pub cover_url: Option<String>,
 }
 
-/// Apple Music 可用音质档位（均由纯 Rust `symphonia` 原生解码，无需外部 libmpv）。
+/// Apple Music 可用音质档位（AAC / ALAC 由纯 Rust `symphonia` 解码，
+/// Dolby Atmos `ec-3` / JOC 由纯 Rust `oxideav-ac3` 解码，全程零外部 C 依赖）。
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
 )]
@@ -303,8 +304,11 @@ pub enum Quality {
     #[serde(alias = "standard", alias = "high")]
     Aac,
     /// AAC 空间音频双耳渲染（FairPlay HLS `aac-binaural`）。
-    #[serde(alias = "atmos-stereo", alias = "atmos-surround")]
+    #[serde(alias = "atmos-stereo")]
     AacBinaural,
+    /// Dolby Atmos 杜比全景声（FairPlay HLS `ec-3` JOC，纯 Rust `oxideav-ac3` 解码渲染）。
+    #[serde(alias = "atmos", alias = "ec3", alias = "atmos-surround")]
+    DolbyAtmos,
     /// Apple Lossless 无损（ALAC，最高 24-bit / 48 kHz）。
     Lossless,
     /// Hi-Res Lossless 高解析度无损（ALAC，最高 24-bit / 192 kHz，通过设备播放分发获取）。
@@ -313,9 +317,10 @@ pub enum Quality {
 }
 
 impl Quality {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Aac,
         Self::AacBinaural,
+        Self::DolbyAtmos,
         Self::Lossless,
         Self::HiResLossless,
     ];
@@ -324,6 +329,7 @@ impl Quality {
         match self {
             Self::Aac => "am-aac-m4a",
             Self::AacBinaural => "am-aac-binaural-m4a",
+            Self::DolbyAtmos => "am-ec3-atmos-m4a",
             Self::Lossless => "am-alac-lossless-m4a",
             Self::HiResLossless => "am-alac-hires-m4a",
         }
@@ -333,6 +339,7 @@ impl Quality {
         match self {
             Self::Aac => "AAC 256kbps",
             Self::AacBinaural => "空间音频 (AAC)",
+            Self::DolbyAtmos => "杜比全景声 (Atmos)",
             Self::Lossless => "ALAC 无损",
             Self::HiResLossless => "Hi-Res 无损",
         }
@@ -342,6 +349,7 @@ impl Quality {
         match self {
             Self::Aac => "AAC",
             Self::AacBinaural => "空间音频",
+            Self::DolbyAtmos => "Atmos",
             Self::Lossless => "无损",
             Self::HiResLossless => "Hi-Res",
         }
@@ -371,6 +379,7 @@ impl Track {
             .any(|t| t == "atmos" || t == "spatial")
         {
             candidates.push(Quality::AacBinaural);
+            candidates.push(Quality::DolbyAtmos);
         }
         if self
             .audio_traits

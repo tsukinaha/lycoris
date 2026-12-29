@@ -1062,6 +1062,11 @@ impl Playback {
             lyrics.prefetch_track_lyrics(client.clone(), credential.clone(), next_track.clone(), cx);
         });
 
+        let device_channels = self
+            .state
+            .audio
+            .as_deref()
+            .map_or(2, AudioPlayer::output_channels);
         let (generation, cancel) = self.state.preload.begin(key);
         let task = RUNTIME.spawn(async move {
             let (tx, mut rx) = mpsc::channel(4);
@@ -1074,6 +1079,7 @@ impl Playback {
                 &next_track,
                 desired_quality,
                 Duration::ZERO,
+                device_channels,
                 Arc::default(),
                 &tx,
                 &cancel,
@@ -1247,6 +1253,11 @@ impl Playback {
                 }));
             }
             PreloadClaim::Miss => {
+                let device_channels = self
+                    .state
+                    .audio
+                    .as_deref()
+                    .map_or(2, AudioPlayer::output_channels);
                 drop(RUNTIME.spawn(async move {
                     let result = prepare_playback(
                         &audio_cache,
@@ -1255,6 +1266,7 @@ impl Playback {
                         &track,
                         desired_quality,
                         resume_at,
+                        device_channels,
                         reused_options,
                         &sender,
                         &cancel,
@@ -1647,9 +1659,20 @@ impl Playback {
         cx.notify();
 
         let track_title = track.title.clone();
+        let device_channels = self
+            .state
+            .audio
+            .as_deref()
+            .map_or(2, AudioPlayer::output_channels);
         let cancel = self.state.load.cancel.clone();
         let task = RUNTIME.spawn(async move {
-            lycoris_audio::PreparedPlayback::prepare_local_file(path, Duration::ZERO, &cancel).await
+            lycoris_audio::PreparedPlayback::prepare_local_file(
+                path,
+                Duration::ZERO,
+                device_channels,
+                &cancel,
+            )
+            .await
         });
         cx.spawn(async move |this, cx| {
             let _ = presentation.await;

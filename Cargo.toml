@@ -52,6 +52,8 @@ lycoris-api = { path = "crates/lycoris-api" }
 lycoris-audio = { path = "crates/lycoris-audio" }
 lycoris-lyrics = { path = "crates/lycoris-lyrics" }
 mpris-server = { version = "0.10.0", default-features = false, features = ["tokio"] }
+oxideav-ac3 = "0.0.15"
+oxideav-core = "0.3"
 palette = { version = "0.7.7", default-features = false, features = ["std"] }
 parking_lot = "0.12"
 plist = "1"

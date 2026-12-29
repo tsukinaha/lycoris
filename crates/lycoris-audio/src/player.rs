@@ -5,12 +5,70 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use rodio::cpal::traits::{DeviceTrait as _, HostTrait as _};
 use rodio::decoder::DecoderError;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source as _};
+use rodio::source::SeekError;
+use rodio::{
+    ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Sample, SampleRate,
+    Source,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::{CachedAudioSource, PreparedStream};
+use crate::eac3::{self, Fmp4Eac3Source};
 
 type StreamingDecoder = Decoder<BufReader<CachedAudioSource>>;
+
+enum PlaybackDecoder {
+    Symphonia(Box<StreamingDecoder>),
+    Eac3(Box<Fmp4Eac3Source<CachedAudioSource>>),
+}
+
+impl Iterator for PlaybackDecoder {
+    type Item = Sample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Symphonia(dec) => dec.next(),
+            Self::Eac3(dec) => dec.next(),
+        }
+    }
+}
+
+impl Source for PlaybackDecoder {
+    fn current_span_len(&self) -> Option<usize> {
+        match self {
+            Self::Symphonia(dec) => dec.current_span_len(),
+            Self::Eac3(dec) => dec.current_span_len(),
+        }
+    }
+
+    fn channels(&self) -> ChannelCount {
+        match self {
+            Self::Symphonia(dec) => dec.channels(),
+            Self::Eac3(dec) => dec.channels(),
+        }
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        match self {
+            Self::Symphonia(dec) => dec.sample_rate(),
+            Self::Eac3(dec) => dec.sample_rate(),
+        }
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        match self {
+            Self::Symphonia(dec) => dec.total_duration(),
+            Self::Eac3(dec) => dec.total_duration(),
+        }
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> std::result::Result<(), SeekError> {
+        match self {
+            Self::Symphonia(dec) => dec.try_seek(pos),
+            Self::Eac3(dec) => dec.try_seek(pos),
+        }
+    }
+}
 
 struct CancelOnDrop(Option<CancellationToken>);
 
@@ -33,7 +91,7 @@ impl Drop for CancelOnDrop {
 }
 
 pub struct PreparedPlayback {
-    decoder: StreamingDecoder,
+    decoder: PlaybackDecoder,
     cancellation: CancelOnDrop,
     position_offset: Duration,
 }
@@ -42,10 +100,12 @@ impl PreparedPlayback {
     pub(crate) async fn prepare(
         stream: PreparedStream,
         resume_at: Duration,
+        device_channels: u16,
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let download = stream.cancellation.clone();
-        let decoder = tokio::task::spawn_blocking(move || Self::new(stream, resume_at));
+        let decoder =
+            tokio::task::spawn_blocking(move || Self::new(stream, resume_at, device_channels));
         let Some(result) = cancel.run_until_cancelled(decoder).await else {
             if let Some(download) = download {
                 download.cancel();
@@ -58,6 +118,7 @@ impl PreparedPlayback {
     pub async fn prepare_local_file(
         path: std::path::PathBuf,
         resume_at: Duration,
+        device_channels: u16,
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let stream = tokio::task::spawn_blocking(move || {
@@ -65,7 +126,7 @@ impl PreparedPlayback {
         })
         .await
         .context("打开本地音频文件任务异常退出")??;
-        Self::prepare(stream, resume_at, cancel).await
+        Self::prepare(stream, resume_at, device_channels, cancel).await
     }
 
     pub(crate) fn invalid_audio(error: &anyhow::Error) -> bool {
@@ -79,35 +140,51 @@ impl PreparedPlayback {
         )
     }
 
-    fn new(stream: PreparedStream, resume_at: Duration) -> Result<Self> {
+    fn new(stream: PreparedStream, resume_at: Duration, device_channels: u16) -> Result<Self> {
         let seekable = stream.content_length.is_some();
         let pump_error = stream.pump_error;
         let init_probe_bytes = stream.init_probe_bytes;
         let format_hint = stream.format_hint;
-        let builder = Decoder::builder()
-            .with_data(BufReader::new(stream.source))
-            .with_hint(format_hint)
-            .with_seekable(seekable);
-        let mut decoder = match stream.content_length {
-            Some(content_length) => builder.with_byte_len(content_length).build(),
-            None => builder.build(),
-        }
-        .map_err(|decode_err| {
-            if let Some(slot) = pump_error
-                && let Ok(guard) = slot.lock()
-                && let Some(real_err) = guard.as_ref()
-            {
-                return anyhow::anyhow!("音频流拉取/解密失败：{real_err}");
+        let reader = BufReader::new(stream.source);
+
+        // 对 E-AC-3 / AC-3（Dolby Atmos）fMP4 自动路由至纯 Rust oxideav-ac3 + JOC 解码器；
+        // 对流式非 seekable 源先用 init_probe_bytes 预检，避免回退 seek；对本地/缓存文件直接探测 moov。
+        let try_eac3 = seekable
+            || init_probe_bytes
+                .as_deref()
+                .is_some_and(eac3::is_eac3_init_bytes);
+
+        let mut decoder = if try_eac3 {
+            match eac3::try_open_fmp4_eac3(reader, seekable, device_channels) {
+                Ok(Ok(eac3_source)) => PlaybackDecoder::Eac3(Box::new(eac3_source)),
+                Ok(Err(rewound_reader)) => build_symphonia_decoder(
+                    rewound_reader,
+                    format_hint,
+                    seekable,
+                    stream.content_length,
+                    pump_error,
+                    init_probe_bytes,
+                )?,
+                Err(err) => {
+                    if let Some(slot) = pump_error
+                        && let Ok(guard) = slot.lock()
+                        && let Some(real_err) = guard.as_ref()
+                    {
+                        anyhow::bail!("音频流拉取/解密失败：{real_err}");
+                    }
+                    return Err(err.context("无法解码 Dolby Atmos (E-AC-3) 音频流"));
+                }
             }
-            if matches!(decode_err, DecoderError::UnrecognizedFormat)
-                && let Some(init_bytes) = init_probe_bytes
-                && let Some(detail) = diagnose_symphonia_init(init_bytes, format_hint)
-            {
-                return anyhow::Error::new(decode_err)
-                    .context(format!("无法解码歌曲音频流（{detail}）"));
-            }
-            anyhow::Error::new(decode_err).context("无法解码歌曲音频流")
-        })?;
+        } else {
+            build_symphonia_decoder(
+                reader,
+                format_hint,
+                seekable,
+                stream.content_length,
+                pump_error,
+                init_probe_bytes,
+            )?
+        };
 
         let mut position_offset = Duration::ZERO;
         if !resume_at.is_zero() {
@@ -147,6 +224,41 @@ impl PreparedPlayback {
     }
 }
 
+fn build_symphonia_decoder(
+    reader: BufReader<CachedAudioSource>,
+    format_hint: &'static str,
+    seekable: bool,
+    content_length: Option<u64>,
+    pump_error: Option<std::sync::Arc<Mutex<Option<String>>>>,
+    init_probe_bytes: Option<Vec<u8>>,
+) -> Result<PlaybackDecoder> {
+    let builder = Decoder::builder()
+        .with_data(reader)
+        .with_hint(format_hint)
+        .with_seekable(seekable);
+    let decoder = match content_length {
+        Some(len) => builder.with_byte_len(len).build(),
+        None => builder.build(),
+    }
+    .map_err(|decode_err| {
+        if let Some(slot) = pump_error
+            && let Ok(guard) = slot.lock()
+            && let Some(real_err) = guard.as_ref()
+        {
+            return anyhow::anyhow!("音频流拉取/解密失败：{real_err}");
+        }
+        if matches!(decode_err, DecoderError::UnrecognizedFormat)
+            && let Some(init_bytes) = init_probe_bytes
+            && let Some(detail) = diagnose_symphonia_init(init_bytes, format_hint)
+        {
+            return anyhow::Error::new(decode_err)
+                .context(format!("无法解码歌曲音频流（{detail}）"));
+        }
+        anyhow::Error::new(decode_err).context("无法解码歌曲音频流")
+    })?;
+    Ok(PlaybackDecoder::Symphonia(Box::new(decoder)))
+}
+
 pub fn list_output_devices() -> Vec<String> {
     let host = rodio::cpal::default_host();
     let Ok(devices) = host.output_devices() else {
@@ -166,6 +278,7 @@ pub fn list_output_devices() -> Vec<String> {
 
 pub struct AudioPlayer {
     _device: MixerDeviceSink,
+    output_channels: u16,
     player: Player,
     active_stream: Mutex<Option<CancellationToken>>,
     next_stream: Mutex<Option<CancellationToken>>,
@@ -214,14 +327,21 @@ impl AudioPlayer {
             DeviceSinkBuilder::open_default_sink().context("无法打开默认音频输出设备")?
         };
         device.log_on_drop(false);
+        let output_channels = device.config().channel_count().get();
         let player = Player::connect_new(device.mixer());
         Ok(Self {
             _device: device,
+            output_channels,
             player,
             active_stream: Mutex::new(None),
             next_stream: Mutex::new(None),
             position: Mutex::new(PlaybackPosition::default()),
         })
+    }
+
+    /// 返回当前音频输出设备的声道数（如 2 = 立体声，6 = 5.1，8 = 7.1）。
+    pub fn output_channels(&self) -> u16 {
+        self.output_channels
     }
 
     /// 将已预加载完成的下一曲目直接追加至 rodio 播放队列，实现采样级无缝切歌。
