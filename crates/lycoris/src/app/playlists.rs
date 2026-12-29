@@ -986,6 +986,14 @@ impl BrowserView {
         self.set_track_liked(track, !liked, cx);
     }
 
+    pub(super) fn like_track(&mut self, track: Track, cx: &mut Context<Self>) {
+        if self.liked_toggle_loading.contains(&track.mid) {
+            return;
+        }
+        let target = !self.liked_tracks.get(&track.mid).copied().unwrap_or(false);
+        self.set_track_liked(track, target, cx);
+    }
+
     pub(super) fn unlike_track(&mut self, track: Track, cx: &mut Context<Self>) {
         if self.liked_toggle_loading.contains(&track.mid) {
             return;

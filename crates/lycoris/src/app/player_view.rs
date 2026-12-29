@@ -56,6 +56,8 @@ pub(super) enum PlayerAction {
     Repeat,
     ToggleMute,
     QueueTrack(String),
+    RemoveQueueTrack(String),
+    ClearUpcomingQueue,
     Quality(Quality),
     PrefetchQuality,
     ToggleQuality,
@@ -311,8 +313,11 @@ impl PlayerControlsView {
             .content(move |_, _, cx| {
                 let scale = text_scale(cx);
                 let muted = cx.theme().muted_foreground;
+                let header_controls = controls.clone();
+                let can_clear = tracks.len() > 1;
                 let header = h_flex()
                     .justify_between()
+                    .items_center()
                     .child(
                         div()
                             .text_size(TEXT_BASE * scale.title)
@@ -320,10 +325,30 @@ impl PlayerControlsView {
                             .child("播放队列"),
                     )
                     .child(
-                        div()
-                            .text_size(TEXT_SM * scale.small)
-                            .text_color(muted)
-                            .child(format!("{} 首", tracks.len())),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(TEXT_SM * scale.small)
+                                    .text_color(muted)
+                                    .child(format!("{} 首", tracks.len())),
+                            )
+                            .when(can_clear, |this| {
+                                this.child(
+                                    Button::new("clear-upcoming-queue")
+                                        .debug_selector(|| "clear-upcoming-queue".to_owned())
+                                        .ghost()
+                                        .h(px(26.))
+                                        .px_2()
+                                        .sized_label("清空待播", TEXT_XS * scale.small)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = header_controls.update(cx, |_, cx| {
+                                                cx.emit(PlayerAction::ClearUpcomingQueue)
+                                            });
+                                        }),
+                                )
+                            }),
                     );
                 let body = if tracks.is_empty() {
                     div()
@@ -345,9 +370,13 @@ impl PlayerControlsView {
                                     let track = &tracks[index];
                                     let current = current_mid.as_ref() == Some(&track.mid);
                                     let controls = controls.clone();
+                                    let remove_controls = controls.clone();
                                     let mid = track.mid.clone();
+                                    let remove_mid = mid.clone();
+                                    let group = format!("queue-row-{index}");
                                     h_flex()
                                         .id(("queue-track", index))
+                                        .group(group.clone())
                                         .w_full()
                                         .debug_selector(move || format!("queue-track-{index}"))
                                         .cursor_pointer()
@@ -387,6 +416,42 @@ impl PlayerControlsView {
                                                         .child(track.artists.clone()),
                                                 ),
                                         )
+                                        .when(!current, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(("queue-remove", index))
+                                                    .debug_selector(move || {
+                                                        format!("queue-remove-{index}")
+                                                    })
+                                                    .size(px(24.))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .opacity(0.)
+                                                    .group_hover(group, |style| style.opacity(1.))
+                                                    .hover(|style| style.bg(theme.muted))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let action =
+                                                            PlayerAction::RemoveQueueTrack(
+                                                                remove_mid.clone(),
+                                                            );
+                                                        let _ = remove_controls
+                                                            .update(cx, |_, cx| cx.emit(action));
+                                                    })
+                                                    .child(media_icon_hsla(
+                                                        MediaIcon::WindowClose,
+                                                        theme.muted_foreground,
+                                                        px(12.),
+                                                    )),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .text_size(TEXT_XS * scale.small)
@@ -984,6 +1049,19 @@ impl LyruneView {
                     }
                 }
             }),
+            PlayerAction::RemoveQueueTrack(mid) => {
+                self.playback.update(cx, |playback, cx| {
+                    playback.remove_queue_track(mid, cx);
+                });
+            }
+            PlayerAction::ClearUpcomingQueue => {
+                let removed = self
+                    .playback
+                    .update(cx, |playback, cx| playback.clear_upcoming_queue(cx));
+                if removed > 0 {
+                    self.notify_info(format!("已清空 {removed} 首待播歌曲"), cx);
+                }
+            }
             PlayerAction::ToggleMute => {
                 let settings = &self.preferences.read(cx).settings;
                 let volume = if settings.volume > 0. {

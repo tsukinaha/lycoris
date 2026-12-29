@@ -49,6 +49,152 @@ pub(super) struct PlaybackQueue {
 }
 
 impl PlaybackQueue {
+    /// 将曲目插入到当前播放曲目之后（下一首播放），并同步更新 `current`、`loading` 与 `shuffle_order`。
+    pub(super) fn insert_next(
+        &mut self,
+        current: &mut Option<usize>,
+        loading: &mut Option<usize>,
+        track: Arc<Track>,
+    ) -> usize {
+        self.modified = true;
+        let cur = (*current).filter(|&i| i < self.tracks.len());
+        if let Some(existing) = self.tracks.iter().position(|item| item.mid == track.mid) {
+            if Some(existing) == cur {
+                return existing;
+            }
+            self.remove_at(current, loading, existing);
+        }
+        let cur = (*current).filter(|&i| i < self.tracks.len());
+        let insert_idx = cur.map_or(self.tracks.len(), |i| i + 1);
+        self.tracks.insert(insert_idx, track);
+        if let Some(idx) = current.as_mut()
+            && *idx >= insert_idx
+        {
+            *idx += 1;
+        }
+        if let Some(idx) = loading.as_mut()
+            && *idx >= insert_idx
+        {
+            *idx += 1;
+        }
+        if let Some(order) = &mut self.shuffle_order {
+            for item in order.iter_mut() {
+                if *item >= insert_idx {
+                    *item += 1;
+                }
+            }
+            let pos = (*current)
+                .and_then(|c| order.iter().position(|&item| item == c))
+                .map_or(order.len(), |p| p + 1);
+            order.insert(pos, insert_idx);
+        }
+        insert_idx
+    }
+
+    /// 将曲目追加到队列末尾（若已存在且非当前播放，则移至队尾）。
+    pub(super) fn enqueue_last(
+        &mut self,
+        current: &mut Option<usize>,
+        loading: &mut Option<usize>,
+        track: Arc<Track>,
+    ) -> usize {
+        self.modified = true;
+        let cur = (*current).filter(|&i| i < self.tracks.len());
+        if let Some(existing) = self.tracks.iter().position(|item| item.mid == track.mid) {
+            if Some(existing) == cur {
+                return existing;
+            }
+            self.remove_at(current, loading, existing);
+        }
+        let insert_idx = self.tracks.len();
+        self.tracks.push(track);
+        if let Some(order) = &mut self.shuffle_order {
+            order.push(insert_idx);
+        }
+        insert_idx
+    }
+
+    /// 从队列移除指定曲目（不移除正在播放的当前曲目）。
+    pub(super) fn remove_track(
+        &mut self,
+        current: &mut Option<usize>,
+        loading: &mut Option<usize>,
+        mid: &str,
+    ) -> bool {
+        let Some(index) = self.tracks.iter().position(|t| t.mid == mid) else {
+            return false;
+        };
+        if *current == Some(index) {
+            return false;
+        }
+        self.modified = true;
+        self.remove_at(current, loading, index);
+        true
+    }
+
+    /// 清空除当前播放曲目外的所有待播曲目，返回移除数量。
+    pub(super) fn clear_upcoming(
+        &mut self,
+        current: &mut Option<usize>,
+        loading: &mut Option<usize>,
+    ) -> usize {
+        let Some(cur) = (*current).filter(|&i| i < self.tracks.len()) else {
+            let count = self.tracks.len();
+            self.tracks.clear();
+            self.shuffle_order = None;
+            *current = None;
+            *loading = None;
+            self.modified = true;
+            return count;
+        };
+        let removed = self.tracks.len().saturating_sub(1);
+        if removed == 0 {
+            return 0;
+        }
+        let keep = self.tracks[cur].clone();
+        self.tracks.clear();
+        self.tracks.push(keep);
+        *current = Some(0);
+        *loading = (*loading == Some(cur)).then_some(0);
+        if self.shuffle_order.is_some() {
+            self.shuffle_order = Some(vec![0]);
+        }
+        self.continuation = None;
+        self.modified = true;
+        removed
+    }
+
+    fn remove_at(
+        &mut self,
+        current: &mut Option<usize>,
+        loading: &mut Option<usize>,
+        removed: usize,
+    ) {
+        self.tracks.remove(removed);
+        if let Some(idx) = current.as_mut() {
+            if *idx == removed {
+                *current = None;
+            } else if *idx > removed {
+                *idx -= 1;
+            }
+        }
+        if let Some(idx) = loading.as_mut() {
+            if *idx == removed {
+                *loading = None;
+            } else if *idx > removed {
+                *idx -= 1;
+            }
+        }
+        if let Some(order) = &mut self.shuffle_order {
+            order.retain(|&item| item != removed);
+            for item in order.iter_mut() {
+                if *item > removed {
+                    *item -= 1;
+                }
+            }
+        }
+    }
+
     pub(super) fn insert_external_track_after_current(
         &mut self,
         current: Option<usize>,
@@ -540,6 +686,124 @@ impl Playback {
         .detach();
     }
 
+    pub(super) fn enqueue_next(&mut self, track: Track, cx: &mut Context<Self>) {
+        if self.state.queue.is_none() {
+            let playlist = UserPlaylist {
+                id: UserPlaylistId::Daily,
+                title: track.title.clone(),
+                cover_url: track.cover_url.clone(),
+                description: String::new(),
+                owner: track.artists.clone(),
+                owner_avatar_url: None,
+                track_count: 1,
+            };
+            self.state.pending_restore = None;
+            self.replace_playback_queue(playlist, vec![Arc::new(track)], false, None, cx);
+            self.start_playback(0, Duration::ZERO, None, true, cx);
+            return;
+        }
+        let mut current = self.state.current_track;
+        let mut loading = self.state.load.track.as_ref().map(|t| t.index);
+        if let Some(queue) = &mut self.state.queue {
+            queue.insert_next(&mut current, &mut loading, Arc::new(track));
+        }
+        self.state.current_track = current;
+        if let Some(load) = self.state.load.track.as_mut()
+            && let Some(idx) = loading
+        {
+            load.index = idx;
+        }
+        self.state.queue_version = self.state.queue_version.wrapping_add(1);
+        let quality = self.preferences.read(cx).settings.playback_quality;
+        self.state.reconcile_preload(quality, Instant::now());
+        self.maybe_preload_next(cx);
+        self.persist_current_playback(cx);
+        #[cfg(target_os = "linux")]
+        self.sync_mpris(false, cx);
+        cx.notify();
+    }
+
+    pub(super) fn enqueue_last(&mut self, track: Track, cx: &mut Context<Self>) {
+        if self.state.queue.is_none() {
+            self.enqueue_next(track, cx);
+            return;
+        }
+        let mut current = self.state.current_track;
+        let mut loading = self.state.load.track.as_ref().map(|t| t.index);
+        if let Some(queue) = &mut self.state.queue {
+            queue.enqueue_last(&mut current, &mut loading, Arc::new(track));
+        }
+        self.state.current_track = current;
+        if let Some(load) = self.state.load.track.as_mut()
+            && let Some(idx) = loading
+        {
+            load.index = idx;
+        }
+        self.state.queue_version = self.state.queue_version.wrapping_add(1);
+        let quality = self.preferences.read(cx).settings.playback_quality;
+        self.state.reconcile_preload(quality, Instant::now());
+        self.maybe_preload_next(cx);
+        self.persist_current_playback(cx);
+        #[cfg(target_os = "linux")]
+        self.sync_mpris(false, cx);
+        cx.notify();
+    }
+
+    pub(super) fn remove_queue_track(&mut self, mid: &str, cx: &mut Context<Self>) -> bool {
+        let mut current = self.state.current_track;
+        let mut loading = self.state.load.track.as_ref().map(|t| t.index);
+        let removed = self
+            .state
+            .queue
+            .as_mut()
+            .is_some_and(|queue| queue.remove_track(&mut current, &mut loading, mid));
+        if !removed {
+            return false;
+        }
+        self.state.current_track = current;
+        if let Some(load) = self.state.load.track.as_mut()
+            && let Some(idx) = loading
+        {
+            load.index = idx;
+        }
+        self.state.queue_version = self.state.queue_version.wrapping_add(1);
+        let quality = self.preferences.read(cx).settings.playback_quality;
+        self.state.reconcile_preload(quality, Instant::now());
+        self.maybe_preload_next(cx);
+        self.persist_current_playback(cx);
+        #[cfg(target_os = "linux")]
+        self.sync_mpris(false, cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn clear_upcoming_queue(&mut self, cx: &mut Context<Self>) -> usize {
+        let mut current = self.state.current_track;
+        let mut loading = self.state.load.track.as_ref().map(|t| t.index);
+        let removed = self
+            .state
+            .queue
+            .as_mut()
+            .map_or(0, |queue| queue.clear_upcoming(&mut current, &mut loading));
+        if removed == 0 {
+            return 0;
+        }
+        self.state.current_track = current;
+        if let Some(load) = self.state.load.track.as_mut()
+            && let Some(idx) = loading
+        {
+            load.index = idx;
+        }
+        self.state.queue_version = self.state.queue_version.wrapping_add(1);
+        let quality = self.preferences.read(cx).settings.playback_quality;
+        self.state.reconcile_preload(quality, Instant::now());
+        self.persist_current_playback(cx);
+        #[cfg(target_os = "linux")]
+        self.sync_mpris(false, cx);
+        cx.notify();
+        removed
+    }
+
     pub(super) fn persist_current_playback(&mut self, cx: &mut gpui::App) {
         let Some(account_id) = self.account.read(cx).id() else {
             return;
@@ -578,5 +842,66 @@ impl Playback {
             self.preferences.read(cx).save();
         }
         self.state.last_persisted_at = Instant::now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_track(mid: &str) -> Arc<Track> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "mid": mid,
+                "title": format!("Song {mid}"),
+                "artists": "Artist",
+                "album": "Album",
+                "album_mid": "",
+                "duration_seconds": 180,
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn queue_insert_next_enqueue_last_remove_and_clear() {
+        let mut queue = PlaybackQueue {
+            playlist_id: UserPlaylistId::Liked,
+            tracks: vec![mk_track("a"), mk_track("b"), mk_track("c")],
+            modified: false,
+            continuation: None,
+            shuffle_order: Some(vec![1, 2, 0]),
+        };
+        let mut current = Some(1); // playing "b"
+        let mut loading = None;
+
+        // insert_next inserts "d" right after "b" (index 2) and updates shuffle_order after 1
+        let idx = queue.insert_next(&mut current, &mut loading, mk_track("d"));
+        assert_eq!(idx, 2);
+        assert_eq!(current, Some(1));
+        assert_eq!(
+            queue.tracks.iter().map(|t| t.mid.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "d", "c"]
+        );
+        assert_eq!(queue.shuffle_order.as_deref(), Some(&[1, 2, 3, 0][..]));
+
+        // enqueue_last appends "e" to the tail
+        queue.enqueue_last(&mut current, &mut loading, mk_track("e"));
+        assert_eq!(queue.tracks.last().unwrap().mid, "e");
+
+        // cannot remove currently playing "b"
+        assert!(!queue.remove_track(&mut current, &mut loading, "b"));
+        // can remove "a" before current, shifting current from 1 -> 0
+        assert!(queue.remove_track(&mut current, &mut loading, "a"));
+        assert_eq!(current, Some(0));
+        assert_eq!(queue.tracks[0].mid, "b");
+
+        // clear_upcoming leaves only currently playing "b"
+        let removed = queue.clear_upcoming(&mut current, &mut loading);
+        assert_eq!(removed, 3);
+        assert_eq!(queue.tracks.len(), 1);
+        assert_eq!(queue.tracks[0].mid, "b");
+        assert_eq!(current, Some(0));
+        assert_eq!(queue.shuffle_order.as_deref(), Some(&[0][..]));
     }
 }

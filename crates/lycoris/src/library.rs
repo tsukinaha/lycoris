@@ -33,8 +33,12 @@ pub enum TrackTableEvent {
     Artist(SearchArtist),
     Album(SearchAlbum),
     TrackAlbum(Track),
+    PlayNext(Track),
+    EnqueueLast(Track),
+    ToggleLike(Track),
     Unlike(Track),
     Download(Track),
+    CopyLink(Track),
     Playlist(UserPlaylist),
 }
 
@@ -1199,6 +1203,86 @@ impl TrackTableDelegate {
             .count()
     }
 
+    fn wrap_track_context_menu(
+        &self,
+        content: AnyElement,
+        track: &Arc<Track>,
+        show_liked_actions: bool,
+    ) -> AnyElement {
+        let sender = self.event_sender.clone();
+        let track = track.as_ref().clone();
+        div()
+            .size_full()
+            .child(content)
+            .context_menu(move |menu, _, _| {
+                let s_next = sender.clone();
+                let t_next = track.clone();
+                let s_last = sender.clone();
+                let t_last = track.clone();
+                let s_dl = sender.clone();
+                let t_dl = track.clone();
+                let s_like = sender.clone();
+                let t_like = track.clone();
+                let mut menu = menu
+                    .item(PopupMenuItem::new("下一首播放").on_click(move |_, _, _| {
+                        let _ = s_next.send(TrackTableEvent::PlayNext(t_next.clone()));
+                    }))
+                    .item(PopupMenuItem::new("加入待播队列").on_click(move |_, _, _| {
+                        let _ = s_last.send(TrackTableEvent::EnqueueLast(t_last.clone()));
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("下载歌曲").on_click(move |_, _, _| {
+                        let _ = s_dl.send(TrackTableEvent::Download(t_dl.clone()));
+                    }))
+                    .item(
+                        PopupMenuItem::new(if show_liked_actions {
+                            "取消喜欢"
+                        } else {
+                            "喜欢此歌曲"
+                        })
+                        .on_click(move |_, _, _| {
+                            if show_liked_actions {
+                                let _ = s_like.send(TrackTableEvent::Unlike(t_like.clone()));
+                            } else {
+                                let _ = s_like.send(TrackTableEvent::ToggleLike(t_like.clone()));
+                            }
+                        }),
+                    );
+
+                let has_album =
+                    !track.album.trim().is_empty() || !track.album_mid.trim().is_empty();
+                let first_artist = track.artist_details.first().cloned();
+                let has_link = !track.mid.trim().is_empty();
+                if has_album || first_artist.is_some() || has_link {
+                    menu = menu.separator();
+                }
+                if has_album {
+                    let s_album = sender.clone();
+                    let t_album = track.clone();
+                    menu = menu.item(PopupMenuItem::new("查看专辑").on_click(move |_, _, _| {
+                        let _ = s_album.send(TrackTableEvent::TrackAlbum(t_album.clone()));
+                    }));
+                }
+                if let Some(artist) = first_artist {
+                    let s_artist = sender.clone();
+                    menu = menu.item(PopupMenuItem::new("查看艺人").on_click(move |_, _, _| {
+                        let _ = s_artist.send(TrackTableEvent::Artist(artist.clone()));
+                    }));
+                }
+                if has_link {
+                    let s_copy = sender.clone();
+                    let t_copy = track.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("复制 Apple Music 链接").on_click(move |_, _, _| {
+                            let _ = s_copy.send(TrackTableEvent::CopyLink(t_copy.clone()));
+                        }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     fn render_artists(&self, row_ix: usize, track: &Track, cx: &App) -> AnyElement {
         if track.artist_details.is_empty() {
             return div()
@@ -1458,7 +1542,7 @@ impl TableDelegate for TrackTableDelegate {
             return div().into_any_element();
         };
         let row_ix = track_ix;
-        match key {
+        let cell = match key {
             "number" => {
                 if self.loading_index == Some(row_ix) {
                     h_flex()
@@ -1652,6 +1736,7 @@ impl TableDelegate for TrackTableDelegate {
                             )),
                     )
                     .when(self.show_liked_actions, |cell| {
+                        let unlike_track = track.as_ref().clone();
                         cell.child(
                             div()
                                 .id(("unlike-track", row_ix))
@@ -1669,7 +1754,7 @@ impl TableDelegate for TrackTableDelegate {
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     let _ = unlike_sender
-                                        .send(TrackTableEvent::Unlike(track.as_ref().clone()));
+                                        .send(TrackTableEvent::Unlike(unlike_track.clone()));
                                 })
                                 .child(media_icon_hsla(
                                     MediaIcon::HeartFilled,
@@ -1682,7 +1767,8 @@ impl TableDelegate for TrackTableDelegate {
                     .into_any_element()
             }
             _ => div().into_any_element(),
-        }
+        };
+        self.wrap_track_context_menu(cell, &track, self.show_liked_actions)
     }
 
     fn render_last_empty_col(

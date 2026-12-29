@@ -271,8 +271,26 @@ impl BrowserView {
                         TrackTableEvent::TrackAlbum(track) => {
                             this.open_track_album(track, window, cx)
                         }
+                        TrackTableEvent::PlayNext(track) => {
+                            let title = track.title.clone();
+                            this.playback
+                                .update(cx, |playback, cx| playback.enqueue_next(track, cx));
+                            this.notify_info(format!("已设为下一首播放：“{title}”"), cx);
+                        }
+                        TrackTableEvent::EnqueueLast(track) => {
+                            let title = track.title.clone();
+                            this.playback
+                                .update(cx, |playback, cx| playback.enqueue_last(track, cx));
+                            this.notify_info(format!("已加入待播队列：“{title}”"), cx);
+                        }
+                        TrackTableEvent::ToggleLike(track) => this.like_track(track, cx),
                         TrackTableEvent::Unlike(track) => this.unlike_track(track, cx),
                         TrackTableEvent::Download(track) => this.download_single_track(track, cx),
+                        TrackTableEvent::CopyLink(track) => {
+                            let url = format!("https://music.apple.com/song/{}", track.mid);
+                            cx.write_to_clipboard(ClipboardItem::new_string(url));
+                            this.notify_success("已复制 Apple Music 歌曲链接", cx);
+                        }
                         TrackTableEvent::Playlist(playlist) => {
                             this.open_home_playlist(playlist, window, cx)
                         }
