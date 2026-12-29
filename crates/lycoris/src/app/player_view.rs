@@ -12,7 +12,7 @@ use gpui_component::{
     slider::{Slider, SliderEvent, SliderState},
     v_flex,
 };
-use lycoris_api::{Quality, SearchAlbum, SearchArtist, Track};
+use lycoris_api::{Quality, SearchArtist, Track};
 use smallvec::SmallVec;
 
 use super::progress_view::{PlaybackProgressView, ProgressInput};
@@ -44,7 +44,7 @@ pub(super) struct PlayerInput {
 
 pub(super) enum PlayerAction {
     ToggleLyrics,
-    Album(SearchAlbum),
+    TrackAlbum(Track),
     Artist(SearchArtist),
     ToggleLike,
     DownloadCurrentTrack,
@@ -522,16 +522,10 @@ impl Render for PlayerControlsView {
             .as_ref()
             .map(|track| track.title.clone())
             .unwrap_or_else(|| "尚未播放".to_owned());
-        let album_link = track.as_ref().and_then(|track| {
-            (!track.album_mid.trim().is_empty() && !track.album.trim().is_empty()).then(|| {
-                SearchAlbum {
-                    mid: track.album_mid.clone(),
-                    title: track.album.clone(),
-                    cover_url: track.cover_url.clone(),
-                    artist: track.artists.clone(),
-                }
-            })
-        });
+        let album_track = track
+            .as_ref()
+            .filter(|track| !track.album.trim().is_empty() || !track.album_mid.trim().is_empty())
+            .map(|track| track.as_ref().clone());
         let metadata_max_width = if narrow {
             px(100.)
         } else if compact {
@@ -546,13 +540,13 @@ impl Render for PlayerControlsView {
             .max_w(metadata_max_width)
             .truncate()
             .font_medium()
-            .when_some(album_link, |this, album| {
+            .when_some(album_track, |this, track| {
                 let hover_color = theme.primary;
                 this.cursor_pointer()
                     .hover(move |style| style.text_color(hover_color))
-                    .on_click(
-                        cx.listener(move |_, _, _, cx| cx.emit(PlayerAction::Album(album.clone()))),
-                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(PlayerAction::TrackAlbum(track.clone()))
+                    }))
             })
             .child(title_text);
         let liked = self.input.liked;
@@ -880,12 +874,12 @@ impl LyruneView {
             PlayerAction::ToggleLyrics => {
                 self.set_cover_backdrop_expanded(!self.cover_backdrop_expanded, window, cx)
             }
-            PlayerAction::Album(album) => {
+            PlayerAction::TrackAlbum(track) => {
                 if self.cover_backdrop_expanded {
                     self.set_cover_backdrop_expanded(false, window, cx);
                 }
                 self.browser.update(cx, |browser, cx| {
-                    browser.open_home_playlist(album.clone().into_playlist(), window, cx)
+                    browser.open_track_album(track.clone(), window, cx)
                 });
             }
             PlayerAction::Artist(artist) => {

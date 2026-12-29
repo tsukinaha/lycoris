@@ -2,7 +2,7 @@ use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
 use crate::account::CredentialSession;
-use crate::client::{ProtocolClient, extract_artwork_url, parse_track_item};
+use crate::client::{ProtocolClient, extract_artwork_url, parse_track_item, url_encode_query};
 use crate::models::{
     ArtworkPalette, HomeFeed, HomeItem, HomeItemKind, HomeShelf, PlaylistPage, RadarTrackPage,
     SearchArtist, SearchPage, Track, UserPlaylist, UserPlaylistId, UserProfile,
@@ -977,6 +977,188 @@ impl ProtocolClient {
         .await
         .context("更新 Apple Music 歌曲喜欢状态任务异常退出")?
     }
+
+    /// 根据单曲解析其所属专辑：
+    /// 1. 若 `track.album_mid` 已有，直接构造专辑；
+    /// 2. 优先通过目录单曲 `/v1/catalog/{sf}/songs/{mid}?include=albums`（及 `/albums`）解析；
+    /// 3. 其次通过资料库单曲 `/v1/me/library/songs/{lib_id}?include=albums`（及 `/albums`）解析；
+    /// 4. 最后按专辑名与艺人名搜索目录专辑回退。
+    pub async fn resolve_song_album(
+        &self,
+        credential: &CredentialSession,
+        track: &Track,
+    ) -> Result<Option<UserPlaylist>> {
+        if !track.album_mid.trim().is_empty() {
+            return Ok(Some(UserPlaylist {
+                id: UserPlaylistId::Album {
+                    mid: track.album_mid.clone(),
+                },
+                title: if track.album.trim().is_empty() {
+                    track.title.clone()
+                } else {
+                    track.album.clone()
+                },
+                cover_url: track.cover_url.clone(),
+                description: String::new(),
+                owner: track.artists.clone(),
+                owner_avatar_url: None,
+                track_count: 0,
+            }));
+        }
+
+        let client = self.clone();
+        let credential = credential.clone();
+        let track = track.clone();
+        tokio::task::spawn_blocking(move || {
+            let sf = client.storefront_blocking(&credential)?;
+
+            if !track.mid.trim().is_empty() && !track.mid.starts_with("i.") {
+                if let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/songs/{}?include=albums", track.mid),
+                ) && let Some(album) = extract_song_album(&json, &track)
+                {
+                    return Ok(Some(album));
+                }
+                if let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/songs/{}/albums", track.mid),
+                ) && let Some(album) = parse_first_album_entry(&json, &track)
+                {
+                    return Ok(Some(album));
+                }
+            }
+
+            let library_id = track
+                .media_mid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| track.mid.starts_with("i.").then_some(track.mid.as_str()));
+            if let Some(lib_id) = library_id {
+                if let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/me/library/songs/{lib_id}?include=albums"),
+                ) && let Some(album) = extract_song_album(&json, &track)
+                {
+                    return Ok(Some(album));
+                }
+                if let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/me/library/songs/{lib_id}/albums"),
+                ) && let Some(album) = parse_first_album_entry(&json, &track)
+                {
+                    return Ok(Some(album));
+                }
+            }
+
+            let album_name = track.album.trim();
+            if !album_name.is_empty() {
+                let mut queries = Vec::new();
+                let artist_name = track.artists.trim();
+                if !artist_name.is_empty() {
+                    queries.push(format!("{album_name} {artist_name}"));
+                }
+                queries.push(album_name.to_owned());
+                for query in queries {
+                    let term = url_encode_query(&query);
+                    if let Ok(json) = client.catalog_get_json_blocking(
+                        &credential,
+                        &format!("/v1/catalog/{sf}/search?term={term}&types=albums&limit=5"),
+                    ) && let Some(album) = pick_matching_album(&json, &track)
+                    {
+                        return Ok(Some(album));
+                    }
+                }
+            }
+
+            Ok(None)
+        })
+        .await
+        .context("解析 Apple Music 单曲所属专辑任务异常退出")?
+    }
+}
+
+fn album_from_resource_or_id(entry: &Value, fallback: &Track) -> Option<UserPlaylist> {
+    if let Some(parsed) = parse_catalog_album_as_playlist(entry) {
+        return Some(parsed);
+    }
+    let mid = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let title = if fallback.album.trim().is_empty() {
+        fallback.title.clone()
+    } else {
+        fallback.album.clone()
+    };
+    Some(UserPlaylist {
+        id: UserPlaylistId::Album { mid },
+        title,
+        cover_url: fallback.cover_url.clone(),
+        description: String::new(),
+        owner: fallback.artists.clone(),
+        owner_avatar_url: None,
+        track_count: 0,
+    })
+}
+
+fn extract_song_album(json: &Value, fallback: &Track) -> Option<UserPlaylist> {
+    let album_entry = json
+        .get("data")?
+        .as_array()?
+        .first()?
+        .get("relationships")?
+        .get("albums")?
+        .get("data")?
+        .as_array()?
+        .first()?;
+    album_from_resource_or_id(album_entry, fallback)
+}
+
+fn parse_first_album_entry(json: &Value, fallback: &Track) -> Option<UserPlaylist> {
+    let entry = json.get("data")?.as_array()?.first()?;
+    album_from_resource_or_id(entry, fallback)
+}
+
+fn pick_matching_album(search_json: &Value, track: &Track) -> Option<UserPlaylist> {
+    let items = search_json
+        .get("results")?
+        .get("albums")?
+        .get("data")?
+        .as_array()?;
+    let candidates: Vec<UserPlaylist> = items
+        .iter()
+        .filter_map(parse_catalog_album_as_playlist)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let target_album = track.album.trim().to_lowercase();
+    let target_artist = track.artists.trim().to_lowercase();
+    if let Some(exact) = candidates.iter().find(|cand| {
+        cand.title.trim().to_lowercase() == target_album
+            && (target_artist.is_empty()
+                || cand.owner.trim().to_lowercase().contains(&target_artist)
+                || target_artist.contains(&cand.owner.trim().to_lowercase()))
+    }) {
+        return Some(exact.clone());
+    }
+    if let Some(title_match) = candidates
+        .iter()
+        .find(|cand| cand.title.trim().to_lowercase() == target_album)
+    {
+        return Some(title_match.clone());
+    }
+    if let Some(partial) = candidates.iter().find(|cand| {
+        let title = cand.title.trim().to_lowercase();
+        title.contains(&target_album) || target_album.contains(&title)
+    }) {
+        return Some(partial.clone());
+    }
+    candidates.into_iter().next()
 }
 
 fn parse_social_profile_attrs(attrs: &Value) -> (Option<String>, Option<String>) {
@@ -1784,5 +1966,95 @@ mod tests {
             Some("Alice")
         );
         assert_eq!(extract_name_from_curator("Apple Music"), None);
+    }
+
+    #[test]
+    fn resolves_song_album_from_relationship_and_search_fallback() {
+        let track = Track {
+            song_id: Some(1440868899),
+            singer_id: None,
+            song_type: 0,
+            mid: "1440868899".into(),
+            media_mid: None,
+            audio_traits: vec![],
+            title: "星が瞬くこんな夜に".into(),
+            artists: "supercell".into(),
+            artist_details: vec![],
+            album: "Today Is A Beautiful Day".into(),
+            album_mid: String::new(),
+            cover_url: Some("https://example.com/cover.jpg".into()),
+            duration_seconds: 269,
+        };
+
+        let expanded = json!({
+            "data": [{
+                "id": "1440868899",
+                "type": "songs",
+                "relationships": {
+                    "albums": {
+                        "data": [{
+                            "id": "1536412345",
+                            "type": "albums",
+                            "attributes": {
+                                "name": "Today Is A Beautiful Day",
+                                "artistName": "supercell",
+                                "trackCount": 13,
+                                "artwork": { "url": "https://example.com/al/{w}x{h}.jpg" }
+                            }
+                        }]
+                    }
+                }
+            }]
+        });
+        let resolved = extract_song_album(&expanded, &track).expect("expanded album");
+        assert_eq!(
+            resolved.id,
+            UserPlaylistId::Album {
+                mid: "1536412345".into()
+            }
+        );
+        assert_eq!(resolved.title, "Today Is A Beautiful Day");
+        assert_eq!(resolved.track_count, 13);
+
+        let bare_id = json!({
+            "data": [{
+                "id": "1440868899",
+                "type": "songs",
+                "relationships": {
+                    "albums": {
+                        "data": [{ "id": "l.12345", "type": "library-albums" }]
+                    }
+                }
+            }]
+        });
+        let resolved_bare = extract_song_album(&bare_id, &track).expect("bare id album");
+        assert_eq!(
+            resolved_bare.id,
+            UserPlaylistId::Album {
+                mid: "l.12345".into()
+            }
+        );
+        assert_eq!(resolved_bare.title, "Today Is A Beautiful Day");
+
+        let search = json!({
+            "results": {
+                "albums": {
+                    "data": [
+                        {
+                            "id": "111",
+                            "type": "albums",
+                            "attributes": { "name": "Other Album", "artistName": "Someone" }
+                        },
+                        {
+                            "id": "222",
+                            "type": "albums",
+                            "attributes": { "name": "Today Is A Beautiful Day", "artistName": "supercell" }
+                        }
+                    ]
+                }
+            }
+        });
+        let matched = pick_matching_album(&search, &track).expect("matched album");
+        assert_eq!(matched.id, UserPlaylistId::Album { mid: "222".into() });
     }
 }

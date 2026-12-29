@@ -579,28 +579,79 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DownloadPathStyle {
+    /// `歌手/专辑名/音乐.m4a`
+    #[default]
+    ArtistAlbumNested,
+    /// `歌手 - 专辑名/音乐.m4a`
+    ArtistAlbumFlat,
+}
+
+impl DownloadPathStyle {
+    pub const ALL: [Self; 2] = [Self::ArtistAlbumNested, Self::ArtistAlbumFlat];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ArtistAlbumNested => "artist-album-nested",
+            Self::ArtistAlbumFlat => "artist-album-flat",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ArtistAlbumNested => "歌手 / 专辑名 / 音乐",
+            Self::ArtistAlbumFlat => "歌手 - 专辑名 / 音乐",
+        }
+    }
+
+    pub const fn example_path(self) -> &'static str {
+        match self {
+            Self::ArtistAlbumNested => "歌手/专辑名/音乐.m4a",
+            Self::ArtistAlbumFlat => "歌手 - 专辑名/音乐.m4a",
+        }
+    }
+}
+
 pub fn track_download_path(
     base_dir: &Path,
-    collection: Option<&str>,
-    track_number: Option<usize>,
+    style: DownloadPathStyle,
+    fallback_album: Option<&str>,
     track: &Track,
-    quality: Quality,
 ) -> PathBuf {
-    let dir = match collection.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(folder) => base_dir.join(sanitize_filename(folder)),
-        None => base_dir.to_path_buf(),
+    let artist_raw = track.artists.trim();
+    let artist = if artist_raw.is_empty() {
+        "未知艺人".to_owned()
+    } else {
+        let sanitized = sanitize_filename(artist_raw);
+        if sanitized == "untitled" {
+            "未知艺人".to_owned()
+        } else {
+            sanitized
+        }
+    };
+    let album_raw = if !track.album.trim().is_empty() {
+        track.album.trim()
+    } else {
+        fallback_album.map(str::trim).unwrap_or_default()
+    };
+    let album = if album_raw.is_empty() {
+        "未知专辑".to_owned()
+    } else {
+        let sanitized = sanitize_filename(album_raw);
+        if sanitized == "untitled" {
+            "未知专辑".to_owned()
+        } else {
+            sanitized
+        }
     };
     let title = sanitize_filename(&track.title);
-    let artist = sanitize_filename(&track.artists);
-    let stem = match (collection.is_some(), track_number, artist.as_str()) {
-        (true, Some(num), "untitled") => format!("{num:02} - {title}"),
-        (true, Some(num), _) => format!("{num:02} - {artist} - {title}"),
-        (true, None, "untitled") => title,
-        (true, None, _) => format!("{artist} - {title}"),
-        (false, _, "untitled") => format!("{title} [{}]", quality.badge_label()),
-        (false, _, _) => format!("{artist} - {title} [{}]", quality.badge_label()),
+    let dir = match style {
+        DownloadPathStyle::ArtistAlbumNested => base_dir.join(&artist).join(&album),
+        DownloadPathStyle::ArtistAlbumFlat => base_dir.join(format!("{artist} - {album}")),
     };
-    dir.join(format!("{stem}.m4a"))
+    dir.join(format!("{title}.m4a"))
 }
 
 fn copy_file_atomic(src: &Path, dest: &Path) -> Result<u64> {
@@ -1125,22 +1176,33 @@ mod tests {
             duration_seconds: 240,
         };
         let base = Path::new("/tmp/Lycoris");
-        let single = track_download_path(base, None, None, &track, Quality::Lossless);
+        let nested = track_download_path(base, DownloadPathStyle::ArtistAlbumNested, None, &track);
         assert_eq!(
-            single,
-            PathBuf::from("/tmp/Lycoris/霜月はるか _ Revo - schwarzweiß ~霧の向こう~ [无损].m4a")
-        );
-        let album = track_download_path(
-            base,
-            Some("Cross: bouquet"),
-            Some(3),
-            &track,
-            Quality::HiResLossless,
-        );
-        assert_eq!(
-            album,
+            nested,
             PathBuf::from(
-                "/tmp/Lycoris/Cross_ bouquet/03 - 霜月はるか _ Revo - schwarzweiß ~霧の向こう~.m4a"
+                "/tmp/Lycoris/霜月はるか _ Revo/Cross bouquet/schwarzweiß ~霧の向こう~.m4a"
+            )
+        );
+        let flat = track_download_path(base, DownloadPathStyle::ArtistAlbumFlat, None, &track);
+        assert_eq!(
+            flat,
+            PathBuf::from(
+                "/tmp/Lycoris/霜月はるか _ Revo - Cross bouquet/schwarzweiß ~霧の向こう~.m4a"
+            )
+        );
+
+        let mut no_album = track.clone();
+        no_album.album.clear();
+        let fallback = track_download_path(
+            base,
+            DownloadPathStyle::ArtistAlbumNested,
+            Some("Cross: bouquet"),
+            &no_album,
+        );
+        assert_eq!(
+            fallback,
+            PathBuf::from(
+                "/tmp/Lycoris/霜月はるか _ Revo/Cross_ bouquet/schwarzweiß ~霧の向こう~.m4a"
             )
         );
     }

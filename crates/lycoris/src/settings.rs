@@ -12,6 +12,7 @@ use gpui::{Keystroke, WindowAppearance};
 use lycoris_api::{
     Quality, Track, UserPlaylist, UserPlaylistId, UserProfile, new_client_guid,
 };
+use lycoris_audio::DownloadPathStyle;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -516,6 +517,7 @@ pub struct AppSettings {
     #[serde(flatten)]
     pub(crate) shortcuts: Shortcuts,
     pub playback_quality: Quality,
+    pub download_path_style: DownloadPathStyle,
     pub sync_playback_history: bool,
     pub shuffle: bool,
     pub repeat_mode: RepeatMode,
@@ -561,6 +563,7 @@ impl Default for AppSettings {
             navigation_history_limit: DEFAULT_NAVIGATION_HISTORY_LIMIT,
             shortcuts: Shortcuts::default(),
             playback_quality: Quality::default(),
+            download_path_style: DownloadPathStyle::default(),
             sync_playback_history: true,
             shuffle: false,
             repeat_mode: RepeatMode::Off,
@@ -1150,6 +1153,7 @@ mod tests {
                 ..Shortcuts::default()
             },
             playback_quality: Quality::Aac,
+            download_path_style: DownloadPathStyle::ArtistAlbumNested,
             sync_playback_history: false,
             shuffle: false,
             repeat_mode: RepeatMode::Off,
@@ -1309,6 +1313,7 @@ mod tests {
                 next_track_shortcut: Some("ctrl-;".into()),
             },
             playback_quality: Quality::HiResLossless,
+            download_path_style: DownloadPathStyle::ArtistAlbumFlat,
             sync_playback_history: false,
             shuffle: true,
             repeat_mode: RepeatMode::All,

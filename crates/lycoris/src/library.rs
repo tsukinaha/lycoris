@@ -32,6 +32,7 @@ use crate::settings::{LibraryPreferences, LibrarySort};
 pub enum TrackTableEvent {
     Artist(SearchArtist),
     Album(SearchAlbum),
+    TrackAlbum(Track),
     Unlike(Track),
     Download(Track),
     Playlist(UserPlaylist),
@@ -1467,22 +1468,18 @@ impl TableDelegate for TrackTableDelegate {
                 } else {
                     track.album.clone()
                 };
-                let album_link = (!track.album_mid.trim().is_empty()
-                    && !track.album.trim().is_empty())
-                .then(|| SearchAlbum {
-                    mid: track.album_mid.clone(),
-                    title: track.album.clone(),
-                    cover_url: track.cover_url.clone(),
-                    artist: track.artists.clone(),
-                });
+                let album_track = (!track.album.trim().is_empty()
+                    || !track.album_mid.trim().is_empty())
+                .then(|| track.as_ref().clone());
                 h_flex()
                     .id(("track-album", row_ix))
+                    .debug_selector(move || format!("track-album-{row_ix}"))
                     .text_size(TEXT_BASE * scale.body)
                     .w_full()
                     .h_full()
                     .truncate()
                     .text_color(cx.theme().secondary_foreground)
-                    .when_some(album_link, |this, album| {
+                    .when_some(album_track, |this, track| {
                         let sender = self.event_sender.clone();
                         let hover_color = cx.theme().primary;
                         this.cursor_pointer()
@@ -1490,7 +1487,7 @@ impl TableDelegate for TrackTableDelegate {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
-                                let _ = sender.send(TrackTableEvent::Album(album.clone()));
+                                let _ = sender.send(TrackTableEvent::TrackAlbum(track.clone()));
                             })
                     })
                     .child(album)

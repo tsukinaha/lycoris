@@ -11,8 +11,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub use cache::{
-    AudioCache, audio_cache_limit_bytes, cache_key, default_download_dir, sanitize_filename,
-    track_download_path,
+    AudioCache, DownloadPathStyle, audio_cache_limit_bytes, cache_key, default_download_dir,
+    sanitize_filename, track_download_path,
 };
 pub use player::{AudioPlayer, PreparedPlayback};
 
@@ -199,38 +199,39 @@ pub async fn download_track(
     track: &Track,
     desired_quality: Quality,
     dest_dir: &Path,
-    collection: Option<&str>,
-    track_number: Option<usize>,
+    path_style: DownloadPathStyle,
+    fallback_album: Option<&str>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<DownloadedTrack> {
     anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
 
-    // 若目标文件已存在（以偏好音质检查），直接跳过重复下载。
-    if let Some(expected_quality) = track.preferred_quality_from_metadata(desired_quality) {
-        let candidate_path =
-            track_download_path(dest_dir, collection, track_number, track, expected_quality);
-        if let Ok(meta) = std::fs::metadata(&candidate_path)
-            && meta.is_file()
-            && meta.len() > 0
-        {
-            return Ok(DownloadedTrack {
-                path: candidate_path,
-                quality: expected_quality,
-                size_bytes: meta.len(),
-                reused_existing: true,
-            });
-        }
-        if let Some(size_bytes) = audio_cache
-            .copy_cached_to(track, expected_quality, &candidate_path, cancel)
+    let dest_path = track_download_path(dest_dir, path_style, fallback_album, track);
+    if let Ok(meta) = std::fs::metadata(&dest_path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return Ok(DownloadedTrack {
+            path: dest_path,
+            quality: track
+                .preferred_quality_from_metadata(desired_quality)
+                .unwrap_or(desired_quality),
+            size_bytes: meta.len(),
+            reused_existing: true,
+        });
+    }
+
+    // 若音频缓存已有匹配音质的完整解密文件，直接复制到目标路径。
+    if let Some(expected_quality) = track.preferred_quality_from_metadata(desired_quality)
+        && let Some(size_bytes) = audio_cache
+            .copy_cached_to(track, expected_quality, &dest_path, cancel)
             .await?
-        {
-            return Ok(DownloadedTrack {
-                path: candidate_path,
-                quality: expected_quality,
-                size_bytes,
-                reused_existing: false,
-            });
-        }
+    {
+        return Ok(DownloadedTrack {
+            path: dest_path,
+            quality: expected_quality,
+            size_bytes,
+            reused_existing: false,
+        });
     }
 
     let options = client.playback_options(credential, track).await?;
@@ -244,25 +245,13 @@ pub async fn download_track(
         let Some(option) = options.iter().find(|opt| opt.quality == candidate) else {
             continue;
         };
-        let path = track_download_path(dest_dir, collection, track_number, track, option.quality);
-        if let Ok(meta) = std::fs::metadata(&path)
-            && meta.is_file()
-            && meta.len() > 0
-        {
-            return Ok(DownloadedTrack {
-                path,
-                quality: option.quality,
-                size_bytes: meta.len(),
-                reused_existing: true,
-            });
-        }
         match audio_cache
-            .download_hls_to_file(credential, track, option, &path, cancel)
+            .download_hls_to_file(credential, track, option, &dest_path, cancel)
             .await
         {
             Ok(size_bytes) => {
                 return Ok(DownloadedTrack {
-                    path,
+                    path: dest_path,
                     quality: option.quality,
                     size_bytes,
                     reused_existing: false,
@@ -283,15 +272,13 @@ pub async fn download_track(
                         continue;
                     }
                 };
-                let cenc_path =
-                    track_download_path(dest_dir, collection, track_number, track, cenc_opt.quality);
                 match audio_cache
-                    .download_hls_to_file(credential, track, &cenc_opt, &cenc_path, cancel)
+                    .download_hls_to_file(credential, track, &cenc_opt, &dest_path, cancel)
                     .await
                 {
                     Ok(size_bytes) => {
                         return Ok(DownloadedTrack {
-                            path: cenc_path,
+                            path: dest_path,
                             quality: cenc_opt.quality,
                             size_bytes,
                             reused_existing: false,

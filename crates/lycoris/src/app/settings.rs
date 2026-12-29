@@ -17,7 +17,7 @@ use gpui_component::{
     v_flex,
 };
 use lycoris_api::Quality;
-use lycoris_audio::audio_cache_limit_bytes;
+use lycoris_audio::{DownloadPathStyle, audio_cache_limit_bytes, default_download_dir};
 
 use super::preferences::Preferences;
 use super::{
@@ -194,6 +194,7 @@ pub(super) enum SettingsAction {
     CheckOnStartup(bool),
     WindowDecoration(WindowDecoration),
     Quality(Quality),
+    DownloadPathStyle(DownloadPathStyle),
     SyncPlaybackHistory(bool),
     ProgressRate(FrameRate),
     HighlightRate(FrameRate),
@@ -1133,6 +1134,24 @@ impl SettingsPage {
                     ),
             )
             .child(hint("同步最近播放和实际听歌时长，用于听歌报告。", cx));
+        let download_layout = segments(cx).children(DownloadPathStyle::ALL.map(|style| {
+            segment(style.id(), settings.download_path_style == style, cx)
+                .debug_selector(move || format!("download-path-style-{}", style.id()))
+                .sized_label(style.label(), TEXT_SM * scale.body)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SettingsAction::DownloadPathStyle(style))
+                }))
+        }));
+        let download_example = format!(
+            "保存至 {}/{}",
+            default_download_dir().display(),
+            settings.download_path_style.example_path()
+        );
+        let download = v_flex()
+            .gap_3()
+            .child(heading(MediaIcon::Download, "音乐下载", cx))
+            .child(field("目录结构", download_layout, cx))
+            .child(hint(download_example, cx));
         v_flex()
             .gap_5()
             .child(
@@ -1158,6 +1177,7 @@ impl SettingsPage {
                         .child(sync),
                 ),
             )
+            .child(section(cx).child(download))
     }
 
     fn render_lyrics(&self, cx: &Context<Self>) -> Div {
@@ -1714,6 +1734,16 @@ impl LyruneView {
                 self.set_window_decoration(*decoration, window, cx)
             }
             SettingsAction::Quality(quality) => self.set_preferred_playback_quality(*quality, cx),
+            SettingsAction::DownloadPathStyle(style) => {
+                if self.preferences.read(cx).settings.download_path_style == *style {
+                    return;
+                }
+                self.preferences.update(cx, |preferences, cx| {
+                    preferences.settings.download_path_style = *style;
+                    cx.notify();
+                });
+                self.preferences.read(cx).save();
+            }
             SettingsAction::SyncPlaybackHistory(enabled) => {
                 if self.preferences.read(cx).settings.sync_playback_history == *enabled {
                     return;

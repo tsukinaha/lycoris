@@ -1,7 +1,9 @@
 //! 普通页面、导航历史、共享页面资源及其控件；歌词和播放控件是窗口中的独立兄弟视图。
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -13,7 +15,7 @@ use gpui_component::{
     v_flex,
 };
 use hashbrown::HashMap;
-use lycoris_api::{PlaylistPage, ProtocolClient, Track, UserPlaylistId};
+use lycoris_api::{PlaylistPage, ProtocolClient, SearchAlbum, Track, UserPlaylist, UserPlaylistId};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -83,6 +85,8 @@ pub(super) struct BrowserView {
     pub(super) pending_playlist_favorites: HashSet<FavoriteTarget>,
     pub(super) downloading_tracks: HashSet<String>,
     pub(super) batch_download: Option<BatchDownloadState>,
+    album_resolve_generation: u64,
+    resolved_track_albums: HashMap<String, UserPlaylist>,
     pub(super) account: Entity<Account>,
     pub(super) preferences: Entity<Preferences>,
     pub(super) playback: Entity<Playback>,
@@ -270,6 +274,9 @@ impl BrowserView {
                         TrackTableEvent::Album(album) => {
                             this.open_home_playlist(album.into_playlist(), window, cx)
                         }
+                        TrackTableEvent::TrackAlbum(track) => {
+                            this.open_track_album(track, window, cx)
+                        }
                         TrackTableEvent::Unlike(track) => this.unlike_track(track, cx),
                         TrackTableEvent::Download(track) => this.download_single_track(track, cx),
                         TrackTableEvent::Playlist(playlist) => {
@@ -315,6 +322,8 @@ impl BrowserView {
             pending_playlist_favorites: HashSet::new(),
             downloading_tracks: HashSet::new(),
             batch_download: None,
+            album_resolve_generation: 0,
+            resolved_track_albums: HashMap::new(),
             account_menu_open: false,
             window_handle: window.window_handle(),
             _subscriptions: subscriptions,
@@ -380,9 +389,106 @@ impl BrowserView {
 
     pub(super) fn cancel_downloads(&mut self) {
         self.downloading_tracks.clear();
+        self.album_resolve_generation = self.album_resolve_generation.wrapping_add(1);
+        self.resolved_track_albums.clear();
         if let Some(batch) = self.batch_download.take() {
             batch.cancel.cancel();
         }
+    }
+
+    pub(super) fn open_track_album(
+        &mut self,
+        track: Track,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.album_resolve_generation = self.album_resolve_generation.wrapping_add(1);
+        if !track.album_mid.trim().is_empty() {
+            let album = SearchAlbum {
+                mid: track.album_mid,
+                title: if track.album.trim().is_empty() {
+                    track.title
+                } else {
+                    track.album
+                },
+                cover_url: track.cover_url,
+                artist: track.artists,
+            };
+            self.open_home_playlist(album.into_playlist(), window, cx);
+            return;
+        }
+        if !track.mid.is_empty()
+            && let Some(cached) = self.resolved_track_albums.get(&track.mid).cloned()
+        {
+            self.open_home_playlist(cached, window, cx);
+            return;
+        }
+        let Some(credential) = self.account.read(cx).credential.clone() else {
+            self.notify_error("请先登录 Apple Music", cx);
+            return;
+        };
+        let Some(client) = self.protocol_client.clone() else {
+            self.notify_error("Apple Music 客户端不可用", cx);
+            return;
+        };
+        let generation = self.album_resolve_generation;
+        let track_mid = track.mid.clone();
+        let album_label = if track.album.trim().is_empty() {
+            track.title.clone()
+        } else {
+            track.album.clone()
+        };
+        let task = crate::runtime::RUNTIME.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                client.resolve_song_album(&credential, &track),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("解析专辑超时"))?
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let Ok((is_current, window_handle)) = this.read_with(cx, |this, _| {
+                (
+                    this.album_resolve_generation == generation,
+                    this.window_handle,
+                )
+            }) else {
+                return;
+            };
+            if !is_current {
+                return;
+            }
+            match result {
+                Ok(Some(album)) => {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.album_resolve_generation != generation {
+                                return;
+                            }
+                            if !track_mid.is_empty() {
+                                this.resolved_track_albums.insert(track_mid, album.clone());
+                            }
+                            this.open_home_playlist(album, window, cx);
+                        });
+                    });
+                }
+                Ok(None) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notify_error(format!("未找到专辑“{album_label}”"), cx);
+                    });
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notify_error(format!("打开专辑“{album_label}”失败：{error:#}"), cx);
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub(super) fn download_single_track(&mut self, track: Track, cx: &mut Context<Self>) {
@@ -409,7 +515,10 @@ impl BrowserView {
             self.notify_error("音频缓存不可用，无法下载", cx);
             return;
         };
-        let desired_quality = self.preferences.read(cx).settings.playback_quality;
+        let (desired_quality, path_style) = {
+            let settings = &self.preferences.read(cx).settings;
+            (settings.playback_quality, settings.download_path_style)
+        };
         let dest_dir = lycoris_audio::default_download_dir();
         let mid = track.mid.clone();
         let title = track.title.clone();
@@ -428,7 +537,7 @@ impl BrowserView {
                 &track,
                 desired_quality,
                 &dest_dir,
-                None,
+                path_style,
                 None,
                 &cancel,
             )
@@ -511,7 +620,10 @@ impl BrowserView {
         };
 
         let total = tracks.len();
-        let desired_quality = self.preferences.read(cx).settings.playback_quality;
+        let (desired_quality, path_style) = {
+            let settings = &self.preferences.read(cx).settings;
+            (settings.playback_quality, settings.download_path_style)
+        };
         let dest_dir = lycoris_audio::default_download_dir();
         let collection_name = playlist.title.clone();
         let playlist_id = playlist.id.clone();
@@ -522,7 +634,6 @@ impl BrowserView {
             total,
             cancel: cancel.clone(),
         });
-        let target_folder = dest_dir.join(lycoris_audio::sanitize_filename(&collection_name));
         self.notify_info(
             format!(
                 "开始批量下载“{collection_name}”（共 {total} 首，{}）…",
@@ -535,26 +646,42 @@ impl BrowserView {
         let (progress_tx, mut progress_rx) = mpsc::channel::<(usize, bool)>(8);
         let worker_cancel = cancel.clone();
         let worker_collection = collection_name.clone();
+        let worker_dest_dir = dest_dir.clone();
         let worker = crate::runtime::RUNTIME.spawn(async move {
             let mut succeeded = 0usize;
             let mut failed = 0usize;
+            let mut common_dir: Option<Option<PathBuf>> = None;
             for (idx, track) in tracks.iter().enumerate() {
                 if worker_cancel.is_cancelled() {
                     break;
                 }
-                let ok = lycoris_audio::download_track(
+                let result = lycoris_audio::download_track(
                     &audio_cache,
                     &client,
                     &credential,
                     track,
                     desired_quality,
-                    &dest_dir,
+                    &worker_dest_dir,
+                    path_style,
                     Some(&worker_collection),
-                    Some(idx + 1),
                     &worker_cancel,
                 )
-                .await
-                .is_ok();
+                .await;
+                let ok = match result {
+                    Ok(done) => {
+                        if let Some(parent) = done.path.parent() {
+                            match &mut common_dir {
+                                None => common_dir = Some(Some(parent.to_path_buf())),
+                                Some(Some(existing)) if existing != parent => {
+                                    common_dir = Some(None);
+                                }
+                                _ => {}
+                            }
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                };
                 if ok {
                     succeeded += 1;
                 } else if !worker_cancel.is_cancelled() {
@@ -562,7 +689,8 @@ impl BrowserView {
                 }
                 let _ = progress_tx.send((idx + 1, ok)).await;
             }
-            (succeeded, failed, worker_cancel.is_cancelled())
+            let saved_dir = common_dir.flatten().unwrap_or(worker_dest_dir);
+            (succeeded, failed, worker_cancel.is_cancelled(), saved_dir)
         });
 
         cx.spawn(async move |this, cx| {
@@ -576,7 +704,7 @@ impl BrowserView {
                     }
                 });
             }
-            let Ok((succeeded, failed, cancelled)) = worker.await else {
+            let Ok((succeeded, failed, cancelled, saved_dir)) = worker.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -592,7 +720,7 @@ impl BrowserView {
                         this.notify_success(
                             format!(
                                 "“{collection_name}”全部 {succeeded} 首已下载至 {}",
-                                target_folder.display()
+                                saved_dir.display()
                             ),
                             cx,
                         );
@@ -600,7 +728,7 @@ impl BrowserView {
                         this.notify_info(
                             format!(
                                 "“{collection_name}”下载完成：成功 {succeeded} 首，失败 {failed} 首（保存至 {}）",
-                                target_folder.display()
+                                saved_dir.display()
                             ),
                             cx,
                         );
@@ -2449,5 +2577,81 @@ mod tests {
             cx.debug_bounds(preview_ids[0]).unwrap().left()
         );
         assert!(cx.debug_bounds(preview_ids[5]).is_none());
+    }
+
+    #[gpui::test]
+    fn test_clicking_song_album_name_opens_album_even_without_album_mid(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use gpui::{Modifiers, size};
+        use lycoris_api::{Track, UserPlaylist, UserPlaylistId};
+
+        cx.update(gpui_component::init);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            window.set_rem_size(px(14.));
+            TestBrowser {
+                browser: new_browser(window, cx),
+                reveal: 0.,
+                hidden: false,
+            }
+        });
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        let browser = host.read_with(cx, |host, _| host.browser.clone());
+
+        let track_without_album_mid: Track = serde_json::from_value(serde_json::json!({
+            "mid": "1440868899",
+            "title": "星が瞬くこんな夜に",
+            "artists": "supercell",
+            "album": "Today Is A Beautiful Day",
+            "album_mid": "",
+            "duration_seconds": 269,
+        }))
+        .unwrap();
+        let resolved_album = UserPlaylist {
+            id: UserPlaylistId::Album {
+                mid: "1536412345".into(),
+            },
+            title: "Today Is A Beautiful Day".into(),
+            cover_url: None,
+            description: String::new(),
+            owner: "supercell".into(),
+            owner_avatar_url: None,
+            track_count: 13,
+        };
+
+        cx.update(|window, cx| {
+            browser.update(cx, |browser, cx| {
+                browser
+                    .resolved_track_albums
+                    .insert("1440868899".into(), resolved_album.clone());
+                let playlist = UserPlaylist::liked();
+                browser.open_home_playlist(playlist, window, cx);
+                browser.track_table.update(cx, |table, cx| {
+                    table
+                        .delegate_mut()
+                        .set_tracks(vec![Arc::new(track_without_album_mid)], false, false);
+                    cx.notify();
+                });
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        let album_cell = cx
+            .debug_bounds("track-album-0")
+            .expect("track album cell must render");
+        cx.simulate_click(album_cell.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        browser.read_with(cx, |browser, _| {
+            assert!(browser.main_content == MainContent::Playlist);
+            let selected = browser
+                .playlist
+                .selected
+                .as_ref()
+                .expect("album playlist should be selected");
+            assert_eq!(selected.id, resolved_album.id);
+            assert_eq!(selected.title, "Today Is A Beautiful Day");
+        });
     }
 }
