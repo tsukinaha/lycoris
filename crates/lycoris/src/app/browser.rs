@@ -283,6 +283,14 @@ impl BrowserView {
                                 .update(cx, |playback, cx| playback.enqueue_last(track, cx));
                             this.notify_info(format!("已加入待播队列：“{title}”"), cx);
                         }
+                        TrackTableEvent::AddToLibrary(track) => {
+                            this.add_track_to_library(track, cx)
+                        }
+                        TrackTableEvent::AddToPlaylist {
+                            playlist_id,
+                            playlist_title,
+                            track,
+                        } => this.add_track_to_playlist(playlist_id, playlist_title, track, cx),
                         TrackTableEvent::ToggleLike(track) => this.like_track(track, cx),
                         TrackTableEvent::Unlike(track) => this.unlike_track(track, cx),
                         TrackTableEvent::Download(track) => this.download_single_track(track, cx),

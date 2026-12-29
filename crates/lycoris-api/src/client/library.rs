@@ -306,6 +306,121 @@ impl ProtocolClient {
         .context("更新 Apple Music 歌单收藏状态任务异常退出")?
     }
 
+    pub async fn create_playlist(
+        &self,
+        credential: &CredentialSession,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<UserPlaylist> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let name = name.trim().to_owned();
+        let description = description
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            anyhow::ensure!(!name.is_empty(), "歌单名称不能为空");
+            let mut attrs = serde_json::Map::new();
+            attrs.insert("name".into(), Value::String(name.clone()));
+            if let Some(desc) = &description {
+                attrs.insert("description".into(), Value::String(desc.clone()));
+            }
+            let body = json!({ "attributes": attrs });
+            let raw = client.catalog_post_blocking(
+                &credential,
+                "/v1/me/library/playlists",
+                Some(&body),
+            )?;
+            let parsed: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            if let Some(item) = parsed
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                && let Some(playlist) = parse_library_playlist(item)
+            {
+                return Ok(playlist);
+            }
+            let id = parsed
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("p.local-{}", name.len()));
+            Ok(UserPlaylist {
+                id: UserPlaylistId::Created { id },
+                title: name,
+                cover_url: None,
+                description: description.unwrap_or_default(),
+                owner: "资料库".to_owned(),
+                owner_avatar_url: None,
+                track_count: 0,
+            })
+        })
+        .await
+        .context("新建 Apple Music 歌单任务异常退出")?
+    }
+
+    pub async fn add_track_to_library(
+        &self,
+        credential: &CredentialSession,
+        track: &Track,
+    ) -> Result<()> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let mid = track.mid.clone();
+        tokio::task::spawn_blocking(move || {
+            anyhow::ensure!(!mid.trim().is_empty(), "歌曲缺少 Apple Music ID");
+            let _ = client.catalog_post_blocking(
+                &credential,
+                &format!("/v1/me/library?ids[songs]={mid}"),
+                None,
+            )?;
+            Ok(())
+        })
+        .await
+        .context("添加歌曲到 Apple Music 资料库任务异常退出")?
+    }
+
+    pub async fn add_track_to_playlist(
+        &self,
+        credential: &CredentialSession,
+        playlist_id: &str,
+        track: &Track,
+    ) -> Result<()> {
+        let client = self.clone();
+        let credential = credential.clone();
+        let playlist_id = playlist_id.to_owned();
+        let track = track.clone();
+        tokio::task::spawn_blocking(move || {
+            let (id, kind) = if !track.mid.trim().is_empty() && !track.mid.starts_with("i.") {
+                (track.mid.as_str(), "songs")
+            } else if let Some(lib_id) = track.media_mid.as_deref().filter(|s| !s.is_empty()) {
+                (lib_id, "library-songs")
+            } else if !track.mid.trim().is_empty() {
+                (track.mid.as_str(), "library-songs")
+            } else {
+                anyhow::bail!("歌曲缺少可用 ID，无法添加到歌单");
+            };
+            let body = json!({
+                "data": [{
+                    "id": id,
+                    "type": kind
+                }]
+            });
+            let _ = client.catalog_post_blocking(
+                &credential,
+                &format!("/v1/me/library/playlists/{playlist_id}/tracks"),
+                Some(&body),
+            )?;
+            Ok(())
+        })
+        .await
+        .context("添加歌曲到 Apple Music 歌单任务异常退出")?
+    }
+
     /// 拉取完整 Apple Music 主页结构：
     /// 1. `/v1/me/recommendations`：保留原生分组标题、推荐理由与封面调色板；
     /// 2. `/v1/me/recent/played`（为空时回退 `/v1/me/history/heavy-rotation`）：填充「最近播放」书架；

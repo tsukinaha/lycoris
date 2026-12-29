@@ -214,6 +214,7 @@ impl BrowserView {
             list.delegate_mut().set_playlists(playlists);
             cx.notify();
         });
+        self.sync_editable_playlists(cx);
         self.load_albums_and_artists(cx);
         if count > 0 && self.main_content == MainContent::Playlist {
             self.select_playlist_with_refresh(
@@ -291,6 +292,19 @@ impl BrowserView {
         .detach();
     }
 
+    pub(super) fn sync_editable_playlists(&self, cx: &mut Context<Self>) {
+        let editable = Arc::new(self.playlist_list.read(cx).delegate().editable_playlists());
+        for table in [
+            &self.track_table,
+            &self.search_track_table,
+            &self.artist_song_table,
+        ] {
+            table.update(cx, |table, _| {
+                table.delegate_mut().set_editable_playlists(editable.clone());
+            });
+        }
+    }
+
     pub(super) fn handle_library_action(
         &mut self,
         action: &LibraryAction,
@@ -299,6 +313,10 @@ impl BrowserView {
     ) {
         if let LibraryAction::Select(index) = action {
             self.select_playlist(*index, window, cx);
+            return;
+        }
+        if let LibraryAction::CreatePlaylist(name) = action {
+            self.create_user_playlist(name.clone(), cx);
             return;
         }
         if let LibraryAction::Sort(sort) = action
@@ -313,7 +331,7 @@ impl BrowserView {
                 LibraryAction::Sort(sort) => delegate.apply_sort(*sort),
                 LibraryAction::Pin(action) => delegate.apply_pin(action),
                 LibraryAction::Query(query) => delegate.set_query(query),
-                LibraryAction::Select(_) => unreachable!(),
+                LibraryAction::Select(_) | LibraryAction::CreatePlaylist(_) => unreachable!(),
             }
             if !matches!(action, LibraryAction::Pin(PinAction::Move { .. })) {
                 list.scroll_to_item(IndexPath::new(0), ScrollStrategy::Top, window, cx);
@@ -326,6 +344,132 @@ impl BrowserView {
             App::notify(cx, self.sidebar_view.entity_id());
         }
         self.sync_playlist_selection(window, cx);
+    }
+
+    fn create_user_playlist(&mut self, name: String, cx: &mut Context<Self>) {
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(credential) = self.account.read(cx).credential.clone() else {
+            self.notify_error("请先登录 Apple Music", cx);
+            return;
+        };
+        let Some(client) = self.protocol_client.clone() else {
+            self.notify_error("Apple Music 客户端不可用", cx);
+            return;
+        };
+        let title_for_toast = trimmed.clone();
+        let task = RUNTIME.spawn(async move {
+            client.create_playlist(&credential, &trimmed, None).await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let mut created_to_open: Option<(AnyWindowHandle, UserPlaylist)> = None;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(playlist) => {
+                    this.playlist_list.update(cx, |list, cx| {
+                        list.delegate_mut().insert_created_playlist(playlist.clone());
+                        cx.notify();
+                    });
+                    this.sync_editable_playlists(cx);
+                    this.notify_success(format!("已创建歌单“{title_for_toast}”"), cx);
+                    created_to_open = Some((this.window_handle, playlist));
+                }
+                Err(error) => {
+                    this.notify_error(format!("新建歌单“{title_for_toast}”失败：{error:#}"), cx);
+                }
+            });
+            if let Some((window_handle, playlist)) = created_to_open {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.open_home_playlist(playlist, window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn add_track_to_library(&mut self, track: Track, cx: &mut Context<Self>) {
+        let Some(credential) = self.account.read(cx).credential.clone() else {
+            self.notify_error("请先登录 Apple Music", cx);
+            return;
+        };
+        let Some(client) = self.protocol_client.clone() else {
+            self.notify_error("Apple Music 客户端不可用", cx);
+            return;
+        };
+        let title = track.title.clone();
+        let task = RUNTIME.spawn(async move {
+            client.add_track_to_library(&credential, &track).await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.notify_success(format!("已将“{title}”添加到资料库"), cx),
+                Err(error) => {
+                    this.notify_error(format!("添加“{title}”到资料库失败：{error:#}"), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn add_track_to_playlist(
+        &mut self,
+        playlist_id: String,
+        playlist_title: String,
+        track: Track,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(credential) = self.account.read(cx).credential.clone() else {
+            self.notify_error("请先登录 Apple Music", cx);
+            return;
+        };
+        let Some(client) = self.protocol_client.clone() else {
+            self.notify_error("Apple Music 客户端不可用", cx);
+            return;
+        };
+        let title = track.title.clone();
+        let pid_clone = playlist_id.clone();
+        let task = RUNTIME.spawn(async move {
+            client
+                .add_track_to_playlist(&credential, &pid_clone, &track)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.notify_success(
+                        format!("已将“{title}”添加到歌单“{playlist_title}”"),
+                        cx,
+                    );
+                    if this.main_content == MainContent::Playlist
+                        && this.playlist.selected.as_ref().is_some_and(|pl| {
+                            matches!(&pl.id, UserPlaylistId::Created { id } if id == &playlist_id)
+                        })
+                    {
+                        this.playlist.force_refresh = true;
+                        this.load_playlist_page(cx);
+                    }
+                }
+                Err(error) => {
+                    this.notify_error(
+                        format!("添加“{title}”到“{playlist_title}”失败：{error:#}"),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     fn save_library_preferences(&self, cx: &mut App) {

@@ -35,6 +35,12 @@ pub enum TrackTableEvent {
     TrackAlbum(Track),
     PlayNext(Track),
     EnqueueLast(Track),
+    AddToLibrary(Track),
+    AddToPlaylist {
+        playlist_id: String,
+        playlist_title: String,
+        track: Track,
+    },
     ToggleLike(Track),
     Unlike(Track),
     Download(Track),
@@ -756,6 +762,27 @@ impl PlaylistListDelegate {
         reorder
     }
 
+    pub fn insert_created_playlist(&mut self, playlist: UserPlaylist) {
+        self.playlists.retain(|item| item.id != playlist.id);
+        let insert_at = self
+            .playlists
+            .iter()
+            .position(|item| item.id == UserPlaylistId::Liked)
+            .map_or(0, |idx| idx + 1);
+        self.playlists.insert(insert_at, playlist);
+        self.rebuild_visible();
+    }
+
+    pub fn editable_playlists(&self) -> Vec<(String, String)> {
+        self.playlists
+            .iter()
+            .filter_map(|pl| match &pl.id {
+                UserPlaylistId::Created { id } => Some((id.clone(), pl.title.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn update_liked_track_count(&mut self, liked: bool) {
         if let Some(playlist) = self
             .playlists
@@ -1135,6 +1162,7 @@ pub struct TrackTableDelegate {
     show_liked_actions: bool,
     show_covers: bool,
     is_album: bool,
+    editable_playlists: Arc<Vec<(String, String)>>,
     available_width: Pixels,
     load_more_sender: mpsc::Sender<()>,
     event_sender: mpsc::UnboundedSender<TrackTableEvent>,
@@ -1158,6 +1186,7 @@ impl TrackTableDelegate {
             show_liked_actions: false,
             show_covers: true,
             is_album: false,
+            editable_playlists: Arc::new(Vec::new()),
             available_width: px(792.),
             load_more_sender,
             event_sender,
@@ -1193,6 +1222,10 @@ impl TrackTableDelegate {
         self.rows.len()
     }
 
+    pub fn set_editable_playlists(&mut self, playlists: Arc<Vec<(String, String)>>) {
+        self.editable_playlists = playlists;
+    }
+
     pub fn disc_count(&self) -> usize {
         if !self.is_album {
             return 0;
@@ -1211,16 +1244,19 @@ impl TrackTableDelegate {
     ) -> AnyElement {
         let sender = self.event_sender.clone();
         let track = track.as_ref().clone();
+        let editable_playlists = self.editable_playlists.clone();
         div()
             .size_full()
             .child(content)
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, window, cx| {
                 let s_next = sender.clone();
                 let t_next = track.clone();
                 let s_last = sender.clone();
                 let t_last = track.clone();
                 let s_dl = sender.clone();
                 let t_dl = track.clone();
+                let s_lib = sender.clone();
+                let t_lib = track.clone();
                 let s_like = sender.clone();
                 let t_like = track.clone();
                 let mut menu = menu
@@ -1235,19 +1271,53 @@ impl TrackTableDelegate {
                         let _ = s_dl.send(TrackTableEvent::Download(t_dl.clone()));
                     }))
                     .item(
-                        PopupMenuItem::new(if show_liked_actions {
-                            "取消喜欢"
-                        } else {
-                            "喜欢此歌曲"
-                        })
-                        .on_click(move |_, _, _| {
-                            if show_liked_actions {
-                                let _ = s_like.send(TrackTableEvent::Unlike(t_like.clone()));
-                            } else {
-                                let _ = s_like.send(TrackTableEvent::ToggleLike(t_like.clone()));
-                            }
+                        PopupMenuItem::new("添加到资料库").on_click(move |_, _, _| {
+                            let _ = s_lib.send(TrackTableEvent::AddToLibrary(t_lib.clone()));
                         }),
                     );
+
+                if !editable_playlists.is_empty() {
+                    let playlists = editable_playlists.clone();
+                    let s_pl = sender.clone();
+                    let t_pl = track.clone();
+                    menu = menu.submenu(
+                        "添加到歌单",
+                        window,
+                        cx,
+                        move |mut sub: gpui_component::menu::PopupMenu, _, _| {
+                        for (playlist_id, playlist_title) in playlists.iter() {
+                            let s = s_pl.clone();
+                            let t = t_pl.clone();
+                            let pid = playlist_id.clone();
+                            let ptitle = playlist_title.clone();
+                            sub = sub.item(PopupMenuItem::new(playlist_title.clone()).on_click(
+                                move |_, _, _| {
+                                    let _ = s.send(TrackTableEvent::AddToPlaylist {
+                                        playlist_id: pid.clone(),
+                                        playlist_title: ptitle.clone(),
+                                        track: t.clone(),
+                                    });
+                                },
+                            ));
+                        }
+                        sub
+                    });
+                }
+
+                menu = menu.item(
+                    PopupMenuItem::new(if show_liked_actions {
+                        "取消喜欢"
+                    } else {
+                        "喜欢此歌曲"
+                    })
+                    .on_click(move |_, _, _| {
+                        if show_liked_actions {
+                            let _ = s_like.send(TrackTableEvent::Unlike(t_like.clone()));
+                        } else {
+                            let _ = s_like.send(TrackTableEvent::ToggleLike(t_like.clone()));
+                        }
+                    }),
+                );
 
                 let has_album =
                     !track.album.trim().is_empty() || !track.album_mid.trim().is_empty();

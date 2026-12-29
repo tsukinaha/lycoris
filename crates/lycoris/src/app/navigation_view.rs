@@ -2,7 +2,8 @@
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _,
     avatar::Avatar,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -432,6 +433,7 @@ pub(super) enum LibraryAction {
     Sort(LibrarySort),
     Pin(PinAction),
     Query(String),
+    CreatePlaylist(String),
 }
 
 pub(super) struct GoHome;
@@ -440,6 +442,8 @@ pub(super) struct SidebarView {
     playlist_list: Entity<ListState<PlaylistListDelegate>>,
     search_input: Entity<InputState>,
     search_open: bool,
+    create_playlist_input: Entity<InputState>,
+    create_playlist_open: bool,
     window_drag_pressed: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -457,6 +461,11 @@ impl SidebarView {
                 .placeholder("搜索")
                 .context_menu(false)
         });
+        let create_playlist_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("新歌单名称，回车创建")
+                .context_menu(false)
+        });
         let subscriptions = vec![
             cx.observe(&preferences, |_, _, cx| cx.notify()),
             cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
@@ -464,6 +473,21 @@ impl SidebarView {
                     cx.emit(LibraryAction::Query(input.read(cx).value().to_string()));
                 }
             }),
+            cx.subscribe_in(
+                &create_playlist_input,
+                window,
+                |this, input, event: &InputEvent, window, cx| {
+                    if this.create_playlist_open && matches!(event, InputEvent::PressEnter { .. }) {
+                        let name = input.read(cx).value().trim().to_owned();
+                        this.create_playlist_open = false;
+                        input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                        if !name.is_empty() {
+                            cx.emit(LibraryAction::CreatePlaylist(name));
+                        }
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe(&playlist_list, |_, _, event: &PinAction, cx| {
                 cx.emit(LibraryAction::Pin(event.clone()));
             }),
@@ -480,12 +504,16 @@ impl SidebarView {
             playlist_list,
             search_input,
             search_open: false,
+            create_playlist_input,
+            create_playlist_open: false,
             window_drag_pressed: false,
             _subscriptions: subscriptions,
         }
     }
     pub(super) fn attach_window(&self, window: &mut Window, cx: &mut App) {
         self.search_input
+            .update(cx, |input, cx| input.attach_window(window, cx));
+        self.create_playlist_input
             .update(cx, |input, cx| input.attach_window(window, cx));
     }
 
@@ -729,10 +757,65 @@ impl SidebarView {
                     .debug_selector(|| "library-title".into())
                     .h_8()
                     .pl_1()
-                    .text_size(TEXT_BASE * scale.title)
-                    .font_semibold()
-                    .child("我的音乐库"),
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(TEXT_BASE * scale.title)
+                            .font_semibold()
+                            .child("我的音乐库"),
+                    )
+                    .child(
+                        Button::new("create-playlist-toggle")
+                            .debug_selector(|| "create-playlist-toggle".into())
+                            .ghost()
+                            .size(px(28.))
+                            .p_0()
+                            .rounded_full()
+                            .tooltip("新建歌单")
+                            .child(
+                                Icon::new(IconName::Plus)
+                                    .size(px(16.))
+                                    .text_color(theme.secondary_foreground),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_playlist_open = !this.create_playlist_open;
+                                if this.create_playlist_open {
+                                    this.create_playlist_input
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                } else {
+                                    this.create_playlist_input.update(cx, |input, cx| {
+                                        input.set_value(String::new(), window, cx)
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    ),
             )
+            .when(self.create_playlist_open, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "create-playlist-input".into())
+                        .w_full()
+                        .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                            this.create_playlist_open = false;
+                            this.create_playlist_input.update(cx, |input, cx| {
+                                input.set_value(String::new(), window, cx)
+                            });
+                            window.blur(cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            Input::new(&self.create_playlist_input)
+                                .small()
+                                .text_size(TEXT_SM * scale.body)
+                                .h(px(30.))
+                                .w_full()
+                                .rounded(px(999.))
+                                .aria_label("新歌单名称"),
+                        ),
+                )
+            })
             .child(self.library_filters(library.filter, window, cx))
             .child(toolbar)
     }
