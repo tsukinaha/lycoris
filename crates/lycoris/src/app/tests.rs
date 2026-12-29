@@ -53,6 +53,7 @@ fn track(mid: &str) -> Track {
         artists: String::new(),
         artist_details: Vec::new(),
         album: String::new(),
+        album_artist: String::new(),
         album_mid: String::new(),
         cover_url: None,
         duration_seconds: 180,

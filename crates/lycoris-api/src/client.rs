@@ -295,13 +295,29 @@ pub(crate) fn parse_track_item(item: &Value) -> Option<Track> {
         .unwrap_or_default();
 
     let rels = item.get("relationships");
-    let album_mid = rels
+    let album_entry = rels
         .and_then(|r| r.get("albums"))
         .and_then(|a| a.get("data"))
         .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.first());
+    let album_mid = album_entry
         .and_then(|entry| entry.get("id"))
         .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let album_artist = album_entry
+        .and_then(|entry| entry.get("attributes"))
+        .and_then(|a| a.get("artistName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            attrs
+                .get("albumArtistName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_default()
         .to_owned();
 
@@ -345,6 +361,7 @@ pub(crate) fn parse_track_item(item: &Value) -> Option<Track> {
         artists,
         artist_details,
         album,
+        album_artist,
         album_mid,
         cover_url,
         duration_seconds: (duration_ms + 500) / 1000,

@@ -2438,14 +2438,18 @@ mod tests {
                     track.clone(),
                     Quality::Lossless,
                     DownloadPathStyle::ArtistAlbumNested,
-                    None,
+                    Some("supercell".into()),
+                    Some("Today Is A Beautiful Day".into()),
+                    Some("Today Is A Beautiful Day".into()),
                     Some(batch_id.clone()),
                 );
                 let id2 = browser.downloads.push_task(
                     track.clone(),
                     Quality::HiResLossless,
                     DownloadPathStyle::ArtistAlbumFlat,
-                    None,
+                    Some("supercell".into()),
+                    Some("Today Is A Beautiful Day".into()),
+                    Some("Today Is A Beautiful Day".into()),
                     Some(batch_id.clone()),
                 );
                 browser.downloads.tasks[0].status = DownloadTaskStatus::Downloading;

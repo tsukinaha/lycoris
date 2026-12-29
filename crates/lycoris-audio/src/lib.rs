@@ -201,6 +201,7 @@ pub async fn download_track(
     desired_quality: Quality,
     dest_dir: &Path,
     path_style: DownloadPathStyle,
+    album_artist_override: Option<&str>,
     fallback_album: Option<&str>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<DownloadedTrack> {
@@ -212,6 +213,7 @@ pub async fn download_track(
         desired_quality,
         dest_dir,
         path_style,
+        album_artist_override,
         fallback_album,
         None,
         cancel,
@@ -229,13 +231,47 @@ pub async fn download_track_with_progress(
     desired_quality: Quality,
     dest_dir: &Path,
     path_style: DownloadPathStyle,
+    album_artist_override: Option<&str>,
     fallback_album: Option<&str>,
     on_progress: Option<DownloadProgressCallback>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<DownloadedTrack> {
     anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
 
-    let dest_path = track_download_path(dest_dir, path_style, fallback_album, track);
+    // 若调用方与曲目元数据均未携带“专辑艺人”，先向 Apple Music 查询专辑元数据，
+    // 防止 OST/合辑中不同歌手的曲目被拆分到多个歌手目录。
+    let mut resolved_album_artist = album_artist_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let a = track.album_artist.trim();
+            (!a.is_empty()).then(|| a.to_owned())
+        });
+    let mut resolved_fallback_album = fallback_album
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if resolved_album_artist.is_none()
+        && let Ok(Some((album_artist, album_title))) =
+            client.resolve_album_metadata(credential, track).await
+    {
+        if !album_artist.trim().is_empty() {
+            resolved_album_artist = Some(album_artist);
+        }
+        if resolved_fallback_album.is_none() && !album_title.trim().is_empty() {
+            resolved_fallback_album = Some(album_title);
+        }
+    }
+    anyhow::ensure!(!cancel.is_cancelled(), "下载已取消");
+
+    let dest_path = track_download_path(
+        dest_dir,
+        path_style,
+        resolved_album_artist.as_deref(),
+        resolved_fallback_album.as_deref(),
+        track,
+    );
     if let Ok(meta) = std::fs::metadata(&dest_path)
         && meta.is_file()
         && meta.len() > 0

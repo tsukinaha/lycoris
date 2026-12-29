@@ -567,10 +567,30 @@ pub fn sanitize_filename(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_space = false;
     for ch in raw.chars() {
-        let mapped = match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => ' ',
-            c => c,
+        let mapped = if ch == '\0' || ch.is_control() {
+            ' '
+        } else {
+            #[cfg(windows)]
+            {
+                match ch {
+                    '/' | '\\' => '／',
+                    ':' => '：',
+                    '*' => '＊',
+                    '?' => '？',
+                    '"' => '＂',
+                    '<' => '＜',
+                    '>' => '＞',
+                    '|' => '｜',
+                    c => c,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                match ch {
+                    '/' => '／',
+                    c => c,
+                }
+            }
         };
         if mapped.is_whitespace() {
             if !last_space && !out.is_empty() {
@@ -582,11 +602,10 @@ pub fn sanitize_filename(raw: &str) -> String {
             last_space = false;
         }
     }
-    let trimmed = out.trim().trim_matches('.');
+    let trimmed = out.trim().trim_start_matches('.');
     let mut clipped: String = trimmed.chars().take(120).collect();
-    let trimmed_end = clipped.trim_end().trim_end_matches('.').to_owned();
-    clipped = trimmed_end;
-    if clipped.is_empty() {
+    clipped = clipped.trim_end().to_owned();
+    if clipped.is_empty() || clipped.chars().all(|c| c == '.') {
         "untitled".to_owned()
     } else {
         clipped
@@ -650,10 +669,18 @@ impl DownloadPathStyle {
 pub fn track_download_path(
     base_dir: &Path,
     style: DownloadPathStyle,
+    album_artist_override: Option<&str>,
     fallback_album: Option<&str>,
     track: &Track,
 ) -> PathBuf {
-    let artist_raw = track.artists.trim();
+    let artist_raw = album_artist_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let a = track.album_artist.trim();
+            (!a.is_empty()).then_some(a)
+        })
+        .unwrap_or_else(|| track.artists.trim());
     let artist = if artist_raw.is_empty() {
         "未知艺人".to_owned()
     } else {
@@ -1206,52 +1233,72 @@ mod tests {
 
     #[test]
     fn sanitize_filename_and_download_paths_handle_special_chars() {
-        assert_eq!(sanitize_filename("a/b:c*d?\"e<f>g|h"), "a_b_c_d__e_f_g_h");
+        assert_eq!(sanitize_filename("メインテーマ/眠る"), "メインテーマ／眠る");
+        assert_eq!(
+            sanitize_filename("魔法使いの夜 オリジナルサウンドトラック"),
+            "魔法使いの夜 オリジナルサウンドトラック"
+        );
         assert_eq!(sanitize_filename("  ...  "), "untitled");
 
-        let track = Track {
+        let ost_track = Track {
             song_id: Some(1),
             singer_id: None,
             song_type: 0,
             mid: "1".into(),
             media_mid: None,
             audio_traits: vec![],
-            title: "schwarzweiß ~霧の向こう~".into(),
-            artists: "霜月はるか / Revo".into(),
+            title: "星が瞬くこんな夜に".into(),
+            artists: "supercell".into(),
             artist_details: vec![],
-            album: "Cross bouquet".into(),
+            album: "魔法使いの夜 オリジナルサウンドトラック".into(),
+            album_artist: "深澤秀行".into(),
             album_mid: String::new(),
             cover_url: None,
             duration_seconds: 240,
         };
         let base = Path::new("/tmp/Lycoris");
-        let nested = track_download_path(base, DownloadPathStyle::ArtistAlbumNested, None, &track);
+        // 即使单曲艺人是 supercell，目录仍归入整张专辑的专辑艺人“深澤秀行”下，且空格不转下划线。
+        let nested = track_download_path(
+            base,
+            DownloadPathStyle::ArtistAlbumNested,
+            None,
+            None,
+            &ost_track,
+        );
         assert_eq!(
             nested,
             PathBuf::from(
-                "/tmp/Lycoris/霜月はるか _ Revo/Cross bouquet/schwarzweiß ~霧の向こう~.m4a"
+                "/tmp/Lycoris/深澤秀行/魔法使いの夜 オリジナルサウンドトラック/星が瞬くこんな夜に.m4a"
             )
         );
-        let flat = track_download_path(base, DownloadPathStyle::ArtistAlbumFlat, None, &track);
+        let flat = track_download_path(
+            base,
+            DownloadPathStyle::ArtistAlbumFlat,
+            None,
+            None,
+            &ost_track,
+        );
         assert_eq!(
             flat,
             PathBuf::from(
-                "/tmp/Lycoris/霜月はるか _ Revo - Cross bouquet/schwarzweiß ~霧の向こう~.m4a"
+                "/tmp/Lycoris/深澤秀行 - 魔法使いの夜 オリジナルサウンドトラック/星が瞬くこんな夜に.m4a"
             )
         );
 
-        let mut no_album = track.clone();
-        no_album.album.clear();
-        let fallback = track_download_path(
+        let mut no_album_meta = ost_track.clone();
+        no_album_meta.album.clear();
+        no_album_meta.album_artist.clear();
+        let overridden = track_download_path(
             base,
             DownloadPathStyle::ArtistAlbumNested,
-            Some("Cross: bouquet"),
-            &no_album,
+            Some("深澤秀行"),
+            Some("魔法使いの夜 オリジナルサウンドトラック"),
+            &no_album_meta,
         );
         assert_eq!(
-            fallback,
+            overridden,
             PathBuf::from(
-                "/tmp/Lycoris/霜月はるか _ Revo/Cross_ bouquet/schwarzweiß ~霧の向こう~.m4a"
+                "/tmp/Lycoris/深澤秀行/魔法使いの夜 オリジナルサウンドトラック/星が瞬くこんな夜に.m4a"
             )
         );
     }
@@ -1271,6 +1318,7 @@ mod tests {
             artists: "Artist".into(),
             artist_details: vec![],
             album: "Album".into(),
+            album_artist: "Artist".into(),
             album_mid: String::new(),
             cover_url: None,
             duration_seconds: 10,

@@ -259,6 +259,7 @@ mod tests {
             artists: "supercell".into(),
             artist_details: vec![],
             album: "Today Is A Beautiful Day".into(),
+            album_artist: "supercell".into(),
             album_mid: "1546033772".into(),
             cover_url: None,
             duration_seconds: 269,

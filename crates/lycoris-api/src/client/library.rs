@@ -792,6 +792,11 @@ impl ProtocolClient {
                         if track.album_mid.is_empty() {
                             track.album_mid = mid.clone();
                         }
+                        if track.album_artist.is_empty()
+                            && !resolved_playlist.owner.trim().is_empty()
+                        {
+                            track.album_artist = resolved_playlist.owner.clone();
+                        }
                         if track.cover_url.is_none() {
                             track.cover_url = resolved_playlist.cover_url.clone();
                         }
@@ -978,6 +983,115 @@ impl ProtocolClient {
         .context("更新 Apple Music 歌曲喜欢状态任务异常退出")?
     }
 
+    /// 解析单曲所属专辑的真实“专辑艺人”（Album Artist）与专辑名，
+    /// 确保同一张合辑/OST 专辑的曲目下载时始终归入同一个专辑目录。
+    pub async fn resolve_album_metadata(
+        &self,
+        credential: &CredentialSession,
+        track: &Track,
+    ) -> Result<Option<(String, String)>> {
+        if !track.album_artist.trim().is_empty() {
+            return Ok(Some((track.album_artist.clone(), track.album.clone())));
+        }
+
+        let client = self.clone();
+        let credential = credential.clone();
+        let track = track.clone();
+        tokio::task::spawn_blocking(move || {
+            let sf = client.storefront_blocking(&credential)?;
+            let fetch_album_attrs = |album_mid: &str| -> Option<(String, String)> {
+                let path = if album_mid.starts_with("l.") {
+                    format!("/v1/me/library/albums/{album_mid}")
+                } else {
+                    format!("/v1/catalog/{sf}/albums/{album_mid}")
+                };
+                let json = client.catalog_get_json_blocking(&credential, &path).ok()?;
+                let attrs = json.get("data")?.as_array()?.first()?.get("attributes")?;
+                let artist = attrs
+                    .get("artistName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?
+                    .to_owned();
+                let name = attrs
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| track.album.clone());
+                Some((artist, name))
+            };
+
+            if !track.album_mid.trim().is_empty()
+                && let Some(meta) = fetch_album_attrs(&track.album_mid)
+            {
+                return Ok(Some(meta));
+            }
+
+            if !track.mid.trim().is_empty() && !track.mid.starts_with("i.") {
+                if let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/songs/{}?include=albums", track.mid),
+                ) && let Some(album) = extract_song_album(&json, &track)
+                    && let Some(meta) = resolve_album_owner_and_title(&album, &fetch_album_attrs)
+                {
+                    return Ok(Some(meta));
+                }
+                if let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/songs/{}/albums", track.mid),
+                ) && let Some(album) = parse_first_album_entry(&json, &track)
+                    && let Some(meta) = resolve_album_owner_and_title(&album, &fetch_album_attrs)
+                {
+                    return Ok(Some(meta));
+                }
+            }
+
+            let library_id = track
+                .media_mid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| track.mid.starts_with("i.").then_some(track.mid.as_str()));
+            if let Some(lib_id) = library_id {
+                if let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/me/library/songs/{lib_id}?include=albums"),
+                ) && let Some(album) = extract_song_album(&json, &track)
+                    && let Some(meta) = resolve_album_owner_and_title(&album, &fetch_album_attrs)
+                {
+                    return Ok(Some(meta));
+                }
+                if let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/me/library/songs/{lib_id}/albums"),
+                ) && let Some(album) = parse_first_album_entry(&json, &track)
+                    && let Some(meta) = resolve_album_owner_and_title(&album, &fetch_album_attrs)
+                {
+                    return Ok(Some(meta));
+                }
+            }
+
+            let album_name = track.album.trim();
+            if !album_name.is_empty() {
+                let term = url_encode_query(album_name);
+                if let Ok(json) = client.catalog_get_json_blocking(
+                    &credential,
+                    &format!("/v1/catalog/{sf}/search?term={term}&types=albums&limit=5"),
+                ) && let Some(album) = pick_matching_album(&json, &track)
+                    && !album.owner.trim().is_empty()
+                {
+                    return Ok(Some((album.owner, album.title)));
+                }
+            }
+
+            Ok(None)
+        })
+        .await
+        .context("解析 Apple Music 专辑艺人任务异常退出")?
+    }
+
     /// 根据单曲解析其所属专辑：
     /// 1. 若 `track.album_mid` 已有，直接构造专辑；
     /// 2. 优先通过目录单曲 `/v1/catalog/{sf}/songs/{mid}?include=albums`（及 `/albums`）解析；
@@ -1077,6 +1191,24 @@ impl ProtocolClient {
         .await
         .context("解析 Apple Music 单曲所属专辑任务异常退出")?
     }
+}
+
+fn resolve_album_owner_and_title(
+    album: &UserPlaylist,
+    fetch_album_attrs: &dyn Fn(&str) -> Option<(String, String)>,
+) -> Option<(String, String)> {
+    if !album.owner.trim().is_empty() && !album.title.trim().is_empty() {
+        // 如果响应已含完整专辑属性（非裸 ID 回退），直接返回。
+        if album.track_count > 0 || album.cover_url.is_some() {
+            return Some((album.owner.clone(), album.title.clone()));
+        }
+    }
+    if let UserPlaylistId::Album { mid } = &album.id
+        && let Some(meta) = fetch_album_attrs(mid)
+    {
+        return Some(meta);
+    }
+    (!album.owner.trim().is_empty()).then(|| (album.owner.clone(), album.title.clone()))
 }
 
 fn album_from_resource_or_id(entry: &Value, fallback: &Track) -> Option<UserPlaylist> {
@@ -1981,6 +2113,7 @@ mod tests {
             artists: "supercell".into(),
             artist_details: vec![],
             album: "Today Is A Beautiful Day".into(),
+            album_artist: String::new(),
             album_mid: String::new(),
             cover_url: Some("https://example.com/cover.jpg".into()),
             duration_seconds: 269,

@@ -44,7 +44,7 @@ pub(super) struct PlayerInput {
 
 pub(super) enum PlayerAction {
     ToggleLyrics,
-    TrackAlbum(Track),
+    TrackAlbum(Box<Track>),
     Artist(SearchArtist),
     ToggleLike,
     DownloadCurrentTrack,
@@ -545,7 +545,7 @@ impl Render for PlayerControlsView {
                 this.cursor_pointer()
                     .hover(move |style| style.text_color(hover_color))
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(PlayerAction::TrackAlbum(track.clone()))
+                        cx.emit(PlayerAction::TrackAlbum(Box::new(track.clone())))
                     }))
             })
             .child(title_text);
@@ -879,7 +879,7 @@ impl LyruneView {
                     self.set_cover_backdrop_expanded(false, window, cx);
                 }
                 self.browser.update(cx, |browser, cx| {
-                    browser.open_track_album(track.clone(), window, cx)
+                    browser.open_track_album((**track).clone(), window, cx)
                 });
             }
             PlayerAction::Artist(artist) => {

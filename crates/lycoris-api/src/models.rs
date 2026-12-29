@@ -262,6 +262,8 @@ pub struct Track {
     #[serde(default)]
     pub artist_details: Vec<SearchArtist>,
     pub album: String,
+    #[serde(default)]
+    pub album_artist: String,
     pub album_mid: String,
     pub cover_url: Option<String>,
     pub duration_seconds: u64,

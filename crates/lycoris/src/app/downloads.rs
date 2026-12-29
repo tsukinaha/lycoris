@@ -94,7 +94,9 @@ pub(super) struct DownloadTask {
     pub(super) track: Track,
     pub(super) desired_quality: Quality,
     pub(super) path_style: DownloadPathStyle,
+    pub(super) album_artist_override: Option<String>,
     pub(super) fallback_album: Option<String>,
+    pub(super) batch_label: Option<String>,
     pub(super) batch_playlist_id: Option<UserPlaylistId>,
     pub(super) status: DownloadTaskStatus,
     pub(super) progress: DownloadProgress,
@@ -164,12 +166,15 @@ impl DownloadsState {
         (active > 0).then(|| (total.saturating_sub(active), total))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_task(
         &mut self,
         track: Track,
         desired_quality: Quality,
         path_style: DownloadPathStyle,
+        album_artist_override: Option<String>,
         fallback_album: Option<String>,
+        batch_label: Option<String>,
         batch_playlist_id: Option<UserPlaylistId>,
     ) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
@@ -179,7 +184,9 @@ impl DownloadsState {
             track,
             desired_quality,
             path_style,
+            album_artist_override,
             fallback_album,
+            batch_label,
             batch_playlist_id,
             status: DownloadTaskStatus::Queued,
             progress: DownloadProgress::default(),
@@ -268,8 +275,17 @@ impl BrowserView {
             (settings.playback_quality, settings.download_path_style)
         };
         let title = track.title.clone();
-        self.downloads
-            .push_task(track, desired_quality, path_style, None, None);
+        let album_artist_override = (!track.album_artist.trim().is_empty())
+            .then(|| track.album_artist.clone());
+        self.downloads.push_task(
+            track,
+            desired_quality,
+            path_style,
+            album_artist_override,
+            None,
+            None,
+            None,
+        );
         self.notify_info(
             format!("已加入下载任务：“{title}”（{}）", desired_quality.label()),
             cx,
@@ -342,15 +358,25 @@ impl BrowserView {
             }
         }
 
+        let is_album = matches!(playlist_id, UserPlaylistId::Album { .. });
+        let album_artist_override = (is_album && !playlist.owner.trim().is_empty())
+            .then(|| playlist.owner.clone());
+        let fallback_album = is_album.then(|| collection_name.clone());
+
         let mut added = 0usize;
         for track in tracks {
             if track.mid.is_empty() || self.downloads.is_track_active(&track.mid) {
                 continue;
             }
+            let effective_album_artist = album_artist_override.clone().or_else(|| {
+                (!track.album_artist.trim().is_empty()).then(|| track.album_artist.clone())
+            });
             self.downloads.push_task(
                 track,
                 desired_quality,
                 path_style,
+                effective_album_artist,
+                fallback_album.clone(),
                 Some(collection_name.clone()),
                 Some(playlist_id.clone()),
             );
@@ -398,6 +424,7 @@ impl BrowserView {
             let track = task.track.clone();
             let desired_quality = task.desired_quality;
             let path_style = task.path_style;
+            let album_artist_override = task.album_artist_override.clone();
             let fallback_album = task.fallback_album.clone();
             let cancel = task.cancel.clone();
             let dest_dir = default_download_dir();
@@ -420,6 +447,7 @@ impl BrowserView {
                     desired_quality,
                     &dest_dir,
                     path_style,
+                    album_artist_override.as_deref(),
                     fallback_album.as_deref(),
                     Some(on_progress),
                     &worker_cancel,
@@ -515,9 +543,12 @@ impl BrowserView {
                         for task in &this.downloads.tasks {
                             if task.batch_playlist_id.as_ref() == Some(&batch_id) {
                                 if label.is_empty()
-                                    && let Some(album) = &task.fallback_album
+                                    && let Some(name) = task
+                                        .batch_label
+                                        .as_ref()
+                                        .or(task.fallback_album.as_ref())
                                 {
-                                    label = album.clone();
+                                    label = name.clone();
                                 }
                                 match task.status {
                                     DownloadTaskStatus::Completed { .. } => succeeded += 1,
